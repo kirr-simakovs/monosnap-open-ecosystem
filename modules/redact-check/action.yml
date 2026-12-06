@@ -1,0 +1,21 @@
+name: "Monosnap Zero-Trust Redact Check"
+description: "Fail CI builds if screenshots OCR text, logs, or bug fixtures contain unredacted API keys, JWTs, or PII."
+author: "Kirr Simakovs (Monosnap.ai & FractalOps.ai)"
+inputs:
+  path:
+    description: "Directory or file path to scan"
+    required: false
+    default: "."
+  include-ip:
+    description: "Flag IPv4 addresses as findings (true/false)"
+    required: false
+    default: "false"
+runs:
+  using: "composite"
+  steps:
+    - name: Run Monosnap redact-check
+      shell: bash
+      run: |
+        EXTRA=""
+        if [ "${{ inputs.include-ip }}" = "true" ]; then EXTRA="--include-ip"; fi
+        python3 "${{ github.action_path }}/redact_check.py" "${{ inputs.path }}" --json $EXTRA
