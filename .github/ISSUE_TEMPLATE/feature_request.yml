@@ -1,0 +1,33 @@
+name: Feature Request / Product Idea
+description: Suggest an improvement, new BYO-Cloud connector, or workflow enhancement for Monosnap
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Capture & Annotation Editor
+        - On-Device OCR & PII Redaction (DLP)
+        - BYO-Cloud Storage (S3 / R2 / B2 / Spaces / Wasabi / SFTP)
+        - Enterprise / Team Controls
+        - Pocket Zero-Upload Web Editor
+        - AI Coding-Agent / MCP / FractalOps Integration
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What workflow problem does this solve?
+      description: Tell us what slows your team down today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How should the ideal workflow feel?
+    validations:
+      required: true

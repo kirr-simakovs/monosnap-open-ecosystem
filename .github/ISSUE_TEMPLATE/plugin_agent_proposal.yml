@@ -1,0 +1,29 @@
+name: Open-Source Plugin / AI Agent Proposal
+description: Propose or contribute an OSS plugin, MCP connector, or agent workflow for Monosnap
+title: "[OSS Plugin / Agent]: "
+labels: ["oss-plugin", "ai-agent"]
+body:
+  - type: input
+    id: module_name
+    attributes:
+      label: Proposed Module / Plugin Name
+      placeholder: "e.g., monosnap-linear-mcp-connector"
+    validations:
+      required: true
+  - type: textarea
+    id: architecture
+    attributes:
+      label: Purpose & Zero-Trust Architecture
+      description: What does the plugin do, what permissions does it require, and how does it avoid leaking secrets/PII?
+    validations:
+      required: true
+  - type: dropdown
+    id: willingness
+    attributes:
+      label: Would you like to collaborate or submit a PR?
+      options:
+        - Yes, I would like to submit a PR
+        - Idea / RFC for the Monosnap & FractalOps AI Lab team
+        - Looking for Enterprise / Pilot integration
+    validations:
+      required: true

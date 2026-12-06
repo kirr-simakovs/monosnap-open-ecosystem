@@ -1,0 +1,54 @@
+name: Bug Report
+description: Report a bug in Monosnap (macOS, Windows, Chrome Extension, Web/Pocket, or OSS Modules)
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! **Zero-Trust Reminder:** Please redact any API keys, emails, tokens, or private URLs before attaching screenshots.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform / Component
+      options:
+        - macOS (Mac App Store)
+        - macOS (Standalone)
+        - Windows
+        - Chrome Extension
+        - Web / Pocket Editor (monosnap.ai/pocket)
+        - BYO-Cloud Connector (S3 / R2 / B2 / Spaces / Wasabi / SFTP)
+        - OSS Plugin / MCP / Agent Module
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: App / OS Version
+      placeholder: "e.g., Monosnap 7.1 (macOS 15.x Apple Silicon)"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear, concise description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy_check
+    attributes:
+      label: Zero-Trust Privacy Check
+      options:
+        - label: I confirm this report and any attached screenshots contain NO API keys, credentials, or unredacted PII.
+          required: true

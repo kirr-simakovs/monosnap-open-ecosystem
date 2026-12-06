@@ -1,0 +1,14 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Disclosure)
+    url: https://github.com/kirr-simakovs/monosnap-open-ecosystem/blob/main/SECURITY.md
+    about: Report security findings privately — never post vulnerabilities or secrets in public issues.
+  - name: Monosnap Guides & Documentation
+    url: https://monosnap.ai/guides/
+    about: Step-by-step BYO-Cloud, Enterprise DLP, Pocket PWA, and MCP setup guides.
+  - name: FractalOps.ai & AI Lab
+    url: https://fractalops.ai/ai-lab
+    about: Multi-IDE Coding-Agent Control Plane & 68–80% AI spend reduction research lab.
+  - name: Direct Founder Contact (LinkedIn — Kirr Simakovs)
+    url: https://www.linkedin.com/in/kirr-simakovs-364a69190/
+    about: Connect directly with the Founder for enterprise partnerships, pilots, or strategic feedback.
