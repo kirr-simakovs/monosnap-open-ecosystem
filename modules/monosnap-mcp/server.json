@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.kirr-simakovs/monosnap-mcp",
+  "title": "Monosnap Local Zero-Trust MCP Server",
+  "description": "Read-only local stdio MCP server for sanitized screenshot & OCR capture context with pre-LLM secret DLP, openat(O_NOFOLLOW|O_DIRECTORY) root pinning, O_NONBLOCK FIFO guard, and zero network sockets.",
+  "version": "1.0.2",
+  "repository": {
+    "url": "https://github.com/kirr-simakovs/monosnap-open-ecosystem",
+    "source": "github",
+    "subfolder": "modules/monosnap-mcp"
+  },
+  "websiteUrl": "https://monosnap.ai/mcp/",
+  "license": "MIT",
+  "transport": {
+    "type": "stdio"
+  },
+  "security": {
+    "networkAccess": "none",
+    "filesystemAccess": "read-only-root-pinned",
+    "localPreLlmRedaction": true
+  }
+}

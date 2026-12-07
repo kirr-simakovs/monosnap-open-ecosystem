@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Monosnap Local Stdio MCP Server v1.0.1 (MIT) — Read-Only, Zero Sockets, Parent-Symlink Root-Pinned.
-CISO Hardening (v1.0.1):
-- Walks EVERY path segment from MONOSNAP_CAPTURE_ROOT via openat(O_NOFOLLOW | O_DIRECTORY) (blocks ./subdir -> /etc).
-- Scrubs sensitive inherited environment variables on startup.
-- Enforces 32 KiB output cap, binary null-byte guard, and mandatory pre-LLM secret redaction (0 network sockets).
+"""Monosnap Local Stdio MCP Server v1.0.2 (MIT) — Read-Only, Zero Sockets, Parent-Symlink + FIFO + Hardlink Guard.
+CISO Hardening (v1.0.2):
+- Walks EVERY path segment from MONOSNAP_CAPTURE_ROOT via openat(O_NOFOLLOW | O_DIRECTORY).
+- Adds O_NONBLOCK FIFO/device guard and st_nlink == 1 hardlink check.
+- Scrubs sensitive inherited environment variables on startup; 32 KiB cap; mandatory pre-LLM DLP; 0 network sockets.
 Copyright (c) 2026 Kirr Simakovs / FractalOps.ai (https://fractalops.ai) & Monosnap.ai (https://monosnap.ai)."""
 from __future__ import annotations
 
@@ -20,8 +20,10 @@ MAX_MCP_BYTES = 32 * 1024
 REDACT_PATTERNS = [
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,255}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,255}\b"),
     re.compile(r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,128}\b"),
     re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,160}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
 ]
 CTX_SECRET_RE = re.compile(
@@ -73,7 +75,7 @@ def read_capture_safe(root: Path, rel_str: str) -> str:
     if not parts:
         raise PermissionError("Empty path blocked")
     dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    fflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     dfd = os.open(str(root), dflags)
     try:
         for seg in parts[:-1]:
@@ -84,7 +86,9 @@ def read_capture_safe(root: Path, rel_str: str) -> str:
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
-                raise PermissionError("Non-regular file blocked")
+                raise PermissionError("Non-regular file (FIFO/device) blocked")
+            if st.st_nlink != 1:
+                raise PermissionError("Hardlinked file blocked (st_nlink != 1)")
             if st.st_size > MAX_MCP_BYTES:
                 raise ValueError("Exceeds 32 KiB MCP cap")
             raw = os.read(fd, MAX_MCP_BYTES + 1)
@@ -98,7 +102,7 @@ def read_capture_safe(root: Path, rel_str: str) -> str:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Monosnap Read-Only Stdio MCP Server v1.0.1")
+    ap = argparse.ArgumentParser(description="Monosnap Read-Only Stdio MCP Server v1.0.2")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if args.self_test:
@@ -110,27 +114,42 @@ def main() -> int:
             root = Path(td)
             outside = Path(td + "_ext")
             outside.mkdir(exist_ok=True)
-            (outside / "pwn.txt").write_text("secret", encoding="utf-8")
+            ext = outside / "pwn.txt"
+            ext.write_text("secret", encoding="utf-8")
             (root / "dirlink").symlink_to(outside)
+            os.mkfifo(root / "pipe.fifo")
+            os.link(ext, root / "hard.txt")
             (root / "ok.md").write_text(
                 "Bug note: " + "AK" + "IA1234567890ABCDEF\n"
                 "id=550e8400-e29b-41d4-a716-446655440000\n"
                 "api_secret=Z9kL3mP8qR2vT6wY1xC5nB4hJ7\n",
                 encoding="utf-8",
             )
-            parent_blocked = False
+            parent_blocked = fifo_blocked = hardlink_blocked = False
             try:
                 read_capture_safe(root, "dirlink/pwn.txt")
             except (OSError, PermissionError):
                 parent_blocked = True
+            try:
+                read_capture_safe(root, "pipe.fifo")
+            except (OSError, PermissionError):
+                fifo_blocked = True
+            try:
+                read_capture_safe(root, "hard.txt")
+            except PermissionError:
+                hardlink_blocked = True
             txt = read_capture_safe(root, "ok.md")
             clean, red = redact_before_llm(txt)
-            (outside / "pwn.txt").unlink()
+            (root / "hard.txt").unlink()
+            ext.unlink()
             outside.rmdir()
-            assert parent_blocked
+            assert parent_blocked and fifo_blocked and hardlink_blocked
             assert red == 2 and "550e8400-e29b-41d4-a716-446655440000" in clean
             assert "socket" not in sys.modules
-            print(f"MONOSNAP_MCP_V101_SELF_TEST_PASS parent_symlink_blocked=1 env_scrubbed={scrubbed} redactions={red} uuid_preserved=1 sockets=0")
+            print(
+                f"MONOSNAP_MCP_V102_SELF_TEST_PASS parent_symlink_blocked=1 fifo_blocked=1 "
+                f"hardlink_blocked=1 env_scrubbed={scrubbed} redactions={red} uuid_preserved=1 sockets=0"
+            )
         return 0
     scrub_environment()
     root = Path(os.environ.get("MONOSNAP_CAPTURE_ROOT", ".")).resolve()
@@ -150,7 +169,7 @@ def main() -> int:
             except Exception as e:
                 resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32001, "message": str(e)}}
         else:
-            resp = {"jsonrpc": "2.0", "id": rid, "result": {"server": "monosnap-mcp", "version": "1.0.1", "readonly": True}}
+            resp = {"jsonrpc": "2.0", "id": rid, "result": {"server": "monosnap-mcp", "version": "1.0.2", "readonly": True}}
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
     return 0

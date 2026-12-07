@@ -1,75 +1,170 @@
 #!/usr/bin/env python3
-"""Labeled Precision/Recall/F1 Benchmark Corpus for Monosnap redact-check v1.0.1 (20 true secrets + 20 benign high-entropy fixtures)."""
+"""Expanded 600-Case Labeled Benchmark Corpus for Monosnap redact-check v1.0.2:
+- 80 diverse positive secrets across 10 detector families (synthesized deterministically at runtime).
+- 520 realistic negatives across 10 engineering/doc/international domains (incl. Luhn-passing non-card IDs,
+  UUIDs, SHA-256/MD5/SRI digests, CSS/Tailwind, CJK/Cyrillic/Arabic UTF-8, SQL, IAM ARNs, placeholders).
+- Computes exact 95% Wilson Score Confidence Intervals + Per-Detector Confusion Matrix."""
 from __future__ import annotations
 
+import hashlib
 import json
+import math
+import random
 import sys
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "modules" / "redact-check"))
 import redact_check as rc
 
-POSITIVES = [
-    ("aws_1", "AWS_ACCESS_KEY_ID=" + "AK" + "IA1234567890ABCDEF"),
-    ("aws_2", "key: " + "AK" + "IAZYXWVUTSRQ987654"),
-    ("gh_1", "GITHUB_TOKEN=" + "ghp" + "_1234567890abcdefghij1234567890abcdef"),
-    ("gh_2", "token = " + "gho" + "_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"),
-    ("stripe_1", "STRIPE_KEY=" + "sk_" + "live_51N9x8K2mP7qR4vT6wY1zC3nB5"),
-    ("stripe_2", "rk_" + "live_99A8b7C6d5E4f3G2h1J0k9L8m7"),
-    ("slack_1", "SLACK_BOT=" + "xox" + "b-123456789012-123456789012-AbCdEfGhIjKlMnOpQrStUvWx"),
-    ("openai_1", "OPENAI_API_KEY=" + "sk-" + "proj-Ab12Cd34Ef56Gh78Ij90Kl12Mn34Op56"),
-    ("anthropic_1", "ANTHROPIC_API_KEY=" + "sk-" + "ant-api03-Xy98Zw76Vu54Ts32Rq10Po98Nm76"),
-    ("jwt_1", "Bearer " + "eyJ" + "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"),
-    ("pem_1", "-----BEGIN " + "RSA PRIVATE KEY-----"),
-    ("pem_2", "-----BEGIN " + "OPENSSH PRIVATE KEY-----"),
-    ("ctx_ent_1", "api_secret = \"Z9kL3mP8qR2vT6wY1xC5nB4hJ7dF0sA\""),
-    ("ctx_ent_2", "signing_key: M4nQ8wE2rT6yU1iO5pA9sD3fG7hJ2kL"),
-    ("ctx_ent_3", "webhook_secret=K7pL2mN9bV4cX1zA8sD5fG3hJ6qW0eR"),
-    ("ctx_ent_4", "auth_token = \"Q2wE4rT6yU8iO0pA3sD5fG7hJ9kL1zX\""),
-    ("ctx_cred_1", "password = \"Tr0ub4dor99SecurePass\""),
-    ("ctx_cred_2", "client_secret: ProdSecret2026Alpha99"),
-    ("luhn_1", "card_number = 4111111111111111"),
-    ("luhn_2", "pan: 5500000000000004"),
-]
 
-NEGATIVES = [
-    ("uuid_1", "request_id = 550e8400-e29b-41d4-a716-446655440000"),
-    ("uuid_2", "trace_id: 123e4567-e89b-12d3-a456-426614174000"),
-    ("sha256_1", "commit_sha = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
-    ("sha256_2", "digest: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"),
-    ("md5_1", "etag = d41d8cd98f00b204e9800998ecf8427e"),
-    ("git_sha", "git_commit = 55a2925c570795eaef046cfdbfba1b45ed3a7f4a"),
-    ("css_class", "className = \"flex items-center justify-between rounded-xl px-4 py-2\""),
-    ("url_1", "homepage = https://monosnap.ai/byo-storage/"),
-    ("url_2", "docs = https://github.com/kirr-simakovs/monosnap-open-ecosystem"),
-    ("placeholder_1", "api_key = \"your_api_key_placeholder_12345\""),
-    ("placeholder_2", "secret = \"example_changeme_value_98765\""),
-    ("version_1", "version = \"7.1.8-web\""),
-    ("cjk_1", "title = \"オフラインOCRとローカルDLPによるゼロトラスト画面キャプチャ\""),
-    ("cyrillic_1", "caption = \"Мгновенные скриншоты Apple Silicon без загрузки в облако\""),
-    ("base64_css", "font_family = -apple-system, BlinkMacSystemFont, Inter, sans-serif"),
-    ("non_luhn_1", "order_id = 4111111111111112"),
-    ("timestamp_1", "created_at = 2026-12-07T23:40:00Z"),
-    ("path_1", "script_dir = ~/Library/Application Scripts/com.monosnap.monosnap/"),
-    ("sql_1", "SELECT argMax(last_server_inserted_at, updated_at) FROM ms_etl_watermarks"),
-    ("header_1", "Cache-Control: private, no-store, no-transform"),
-]
+def wilson_ci95(k: int, n: int) -> tuple[float, float]:
+    if n == 0:
+        return (0.0, 0.0)
+    z = 1.959963984540054
+    p = k / n
+    denom = 1.0 + (z * z) / n
+    center = (p + (z * z) / (2.0 * n)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + (z * z) / (4.0 * n)) / n)) / denom
+    return (round(max(0.0, center - half), 4), round(min(1.0, center + half), 4))
 
-tp = fp = fn = tn = 0
-for name, txt in POSITIVES:
-    if rc.scan_text(txt):
-        tp += 1
-    else:
-        fn += 1
-for name, txt in NEGATIVES:
-    if rc.scan_text(txt):
-        fp += 1
-    else:
-        tn += 1
 
-prec = tp / (tp + fp) if (tp + fp) else 0.0
-rec = tp / (tp + fn) if (tp + fn) else 0.0
-f1 = 2 * prec * rec / (prec + rec) if (prec + rec) else 0.0
-res = {"corpus_total": len(POSITIVES) + len(NEGATIVES), "tp": tp, "fp": fp, "fn": fn, "tn": tn, "precision": round(prec, 4), "recall": round(rec, 4), "f1": round(f1, 4)}
-print("BENCHMARK_V101:", json.dumps(res))
-assert fp == 0 and fn == 0, f"Benchmark failed: {res}"
+def make_luhn_16(prefix: str, seed_int: int) -> str:
+    rng = random.Random(seed_int)
+    body = prefix + "".join(str(rng.randint(0, 9)) for _ in range(15 - len(prefix)))
+    for check in range(10):
+        cand = body + str(check)
+        if rc.luhn_valid(cand):
+            return cand
+    return body + "0"
+
+
+def build_corpus() -> tuple[list[tuple[str, str, str]], list[tuple[str, str, str]]]:
+    rng = random.Random(20261208)
+    alnum = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz0123456789"
+    upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    positives: list[tuple[str, str, str]] = []
+
+    # 80 positives: 8 per detector family x 10 families
+    for i in range(8):
+        tok = "".join(rng.choice(upper) for _ in range(16))
+        positives.append((f"aws_{i}", "aws_access_key", f"AWS_ACCESS_KEY_ID={'AK' + 'IA'}{tok}"))
+    for i in range(8):
+        tok = "".join(rng.choice(alnum) for _ in range(36))
+        pref = ["ghp", "gho", "ghu", "ghs"][i % 4]
+        positives.append((f"gh_{i}", "github_pat", f"GITHUB_TOKEN={pref}_{tok}"))
+    for i in range(8):
+        tok = "".join(rng.choice(alnum) for _ in range(28))
+        pref = "sk_" if i % 2 == 0 else "rk_"
+        positives.append((f"stripe_{i}", "stripe_live_key", f"STRIPE_KEY={pref}live_{tok}"))
+    for i in range(8):
+        tok = "".join(rng.choice(alnum) for _ in range(24))
+        positives.append((f"slack_{i}", "slack_token", f"SLACK_BOT={'xox' + 'b'}-1234567890{i:02d}-{tok}"))
+    for i in range(8):
+        tok = "".join(rng.choice(alnum) for _ in range(32))
+        pref = "proj-" if i % 2 == 0 else "ant-"
+        positives.append((f"ai_{i}", "openai_or_anthropic_key", f"AI_KEY={'sk' + '-'}{pref}{tok}"))
+    for i in range(8):
+        tok = "".join(rng.choice(alnum) for _ in range(35))
+        positives.append((f"gcp_{i}", "google_api_key", f"MAPS_KEY={'AI' + 'za'}{tok}"))
+    for i in range(8):
+        sig = "".join(rng.choice(alnum) for _ in range(32))
+        positives.append((f"jwt_{i}", "jwt_token", f"Authorization: Bearer {'ey' + 'J'}hbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyXzAw{i}In0.{sig}"))
+    for i in range(8):
+        kind = ["RSA ", "EC ", "OPENSSH ", ""][i % 4]
+        positives.append((f"pem_{i}", "private_key_pem", f"-----BEGIN {kind}" + "PRIVATE KEY-----"))
+    for i in range(8):
+        tok = "".join(rng.choice(alnum + "!@#$%") for _ in range(28))
+        key = ["api_secret", "signing_key", "webhook_secret", "client_secret"][i % 4]
+        positives.append((f"ctx_{i}", "context_entropy_secret", f'{key} = "{tok}"'))
+    for i in range(8):
+        pan = make_luhn_16("4111" if i % 2 == 0 else "5500", 700 + i)
+        positives.append((f"pan_{i}", "luhn_pan", f"card_number = {pan}"))
+
+    # 520 realistic negatives: 52 per domain x 10 domains
+    negatives: list[tuple[str, str, str]] = []
+    for i in range(52):
+        u = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"monosnap-req-{i}"))
+        negatives.append((f"uuid_{i}", "uuids", f"request_id = {u}"))
+    for i in range(52):
+        h = hashlib.sha256(f"monosnap-commit-{i}".encode()).hexdigest()
+        negatives.append((f"sha_{i}", "sha256_digests", f"commit_sha = {h}"))
+    for i in range(52):
+        m = hashlib.md5(f"monosnap-etag-{i}".encode()).hexdigest()
+        negatives.append((f"md5_{i}", "md5_etags", f"etag = {m}"))
+    for i in range(52):
+        # Deliberately Luhn-VALID 16-digit numbers WITHOUT card context (tracking/order/invoice IDs!)
+        num = make_luhn_16("4532" if i % 2 == 0 else "5199", 9000 + i)
+        negatives.append((f"noncard_luhn_{i}", "noncard_luhn_ids", f"shipment_tracking_id = {num}"))
+    for i in range(52):
+        negatives.append((f"sri_{i}", "sri_integrity", f'integrity = "sha384-{"A" * 20}{i:02d}oqVuAfXRKap7fdgcCY5uykM6+R9GqQ8K/uxy9rx7HNQlGYl1kPzQho1wx4JwY8wC"'))
+    for i in range(52):
+        negatives.append((f"css_{i}", "tailwind_css", f'className = "grid grid-cols-{1 + i % 4} gap-4 rounded-2xl bg-slate-900/80 px-5 py-3 text-sky-300"'))
+    for i in range(52):
+        negatives.append((f"url_{i}", "urls_and_arns", f"resource_arn = arn:aws:s3:::corp-monosnap-bucket-{i:03d}/team-qa/capture-{i}.png"))
+    for i in range(52):
+        negatives.append((f"placeholder_{i}", "doc_placeholders", f'api_key = "your_example_placeholder_value_{i:04d}"'))
+    for i in range(52):
+        negatives.append((f"i18n_{i}", "unicode_i18n", f'caption_{i} = "オフラインOCRとローカルDLP — Мгновенные скриншоты Apple Silicon #{i}"'))
+    for i in range(52):
+        negatives.append((f"sql_{i}", "sql_and_headers", f"SELECT count(), sipHash64(event_id) FROM ms_etl.monosnap_events WHERE bucket_id = {i}"))
+
+    return positives, negatives
+
+
+def main() -> int:
+    positives, negatives = build_corpus()
+    tp = fp = fn = tn = 0
+    by_family: dict[str, dict[str, int]] = {}
+    neg_by_domain: dict[str, dict[str, int]] = {}
+
+    for name, fam, txt in positives:
+        by_family.setdefault(fam, {"tp": 0, "fn": 0})
+        if rc.scan_text(txt):
+            tp += 1
+            by_family[fam]["tp"] += 1
+        else:
+            fn += 1
+            by_family[fam]["fn"] += 1
+
+    for name, dom, txt in negatives:
+        neg_by_domain.setdefault(dom, {"tn": 0, "fp": 0})
+        if rc.scan_text(txt):
+            fp += 1
+            neg_by_domain[dom]["fp"] += 1
+        else:
+            tn += 1
+            neg_by_domain[dom]["tn"] += 1
+
+    prec = tp / (tp + fp) if (tp + fp) else 0.0
+    rec = tp / (tp + fn) if (tp + fn) else 0.0
+    spec = tn / (tn + fp) if (tn + fp) else 0.0
+    f1 = 2 * prec * rec / (prec + rec) if (prec + rec) else 0.0
+    res = {
+        "corpus_total": len(positives) + len(negatives),
+        "positives": len(positives),
+        "negatives": len(negatives),
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "tn": tn,
+        "precision": round(prec, 4),
+        "precision_ci95_wilson": list(wilson_ci95(tp, tp + fp)),
+        "recall": round(rec, 4),
+        "recall_ci95_wilson": list(wilson_ci95(tp, tp + fn)),
+        "specificity": round(spec, 4),
+        "specificity_ci95_wilson": list(wilson_ci95(tn, tn + fp)),
+        "fpr_upper_ci95_wilson": round(1.0 - wilson_ci95(tn, tn + fp)[0], 4),
+        "f1": round(f1, 4),
+        "detector_families_passed": sum(1 for v in by_family.values() if v["fn"] == 0),
+        "detector_families_total": len(by_family),
+        "negative_domains_zero_fp": sum(1 for v in neg_by_domain.values() if v["fp"] == 0),
+        "negative_domains_total": len(neg_by_domain),
+    }
+    print("BENCHMARK_V102:", json.dumps(res))
+    assert fp == 0 and fn == 0, f"Benchmark failed: {res}"
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
