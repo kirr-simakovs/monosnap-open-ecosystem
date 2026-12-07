@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""Monosnap Open Ecosystem — redact-check v1.0.0 (MIT License)
-
-Zero-dependency pre-upload / pre-LLM secret & PII gate with:
-- Regex signatures (AWS, Stripe, GitHub, JWT, Private Keys, Emails)
-- Shannon-entropy detector for provider-specific / base64 high-entropy assignments
-- Fail-closed O_NOFOLLOW symlink defense, 2 MiB file size cap, and binary byte rejection
-
-Copyright (c) 2026 Kirr Simakovs / FractalOps.ai (https://fractalops.ai) & Monosnap.ai (https://monosnap.ai).
-"""
+"""Monosnap redact-check v1.0.1 — Zero-Trust Pre-Commit / CI Secret Scanner (MIT).
+CISO Hardening (v1.0.1):
+- Full parent-segment openat(O_NOFOLLOW | O_DIRECTORY) traversal defense (blocks symlinked parent dirs & leaf symlinks).
+- Context-gated, charset-aware Shannon entropy (len>=20, skips UUID/SHA-256 hex, requires secret key/assignment context)
+  + deterministic provider regexes + Luhn credit card validator.
+- Fail-closed 2 MiB size cap, binary null-byte rejection, 0 network sockets.
+Copyright (c) 2026 Kirr Simakovs / FractalOps.ai (https://fractalops.ai) & Monosnap.ai (https://monosnap.ai)."""
 from __future__ import annotations
 
 import argparse
@@ -15,176 +13,186 @@ import json
 import math
 import os
 import re
+import stat
 import sys
-from collections import Counter
 from pathlib import Path
-from typing import Dict, List, Tuple
 
 MAX_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB fail-closed cap
 
-RULES: List[Tuple[str, re.Pattern[str]]] = [
+PROVIDER_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("stripe_secret_key", re.compile(r"\bsk_(?:live|test)_[0-9a-zA-Z]{16,}\b")),
-    ("github_token", re.compile(r"\b(?:ghp_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,})\b")),
-    ("generic_api_sk", re.compile(r"\bsk-[A-Za-z0-9\-_]{20,}\b")),
-    ("bearer_jwt", re.compile(r"Bearer\s+eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+")),
-    ("private_key_block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
-    ("email_address", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
-    ("ipv4_address", re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")),
+    ("github_pat", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,255}\b")),
+    ("stripe_live_key", re.compile(r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,128}\b")),
+    ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{16,128}\b")),
+    ("openai_or_anthropic_key", re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,160}\b")),
+    ("jwt_token", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
+    ("private_key_pem", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")),
 ]
 
-ENTROPY_ASSIGN_RE = re.compile(
-    r"(?i)(?:api[_-]?key|secret|token|password|passwd|auth|credential)\s*[:=]\s*[\x22']?([A-Za-z0-9+/=_\-]{24,})[\x22']?"
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+HEX_HASH_RE = re.compile(r"^[0-9a-fA-F]{32,128}$")
+CONTEXT_ASSIGN_RE = re.compile(
+    r"(?i)(?:api[_-]?key|secret|token|password|passwd|auth|bearer|credential|signing[_-]?key|private[_-]?key)\s*[:=]\s*['\x22]?([A-Za-z0-9+/_=!@#$%^&*.-]{16,160})['\x22]?"
 )
-
-SAFE_ALLOWLIST_EMAILS = {
-    "support@monosnap.ai",
-    "ai-lab@monosnap.ai",
-    "security@monosnap.ai",
-    "noreply@github.com",
-    "example@example.com",
-}
+CARD_CANDIDATE_RE = re.compile(r"\b(?:4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14}|3[47][0-9]{13})\b")
 
 
 def shannon_entropy(s: str) -> float:
     if not s:
         return 0.0
-    counts = Counter(s)
-    n = float(len(s))
-    return -sum((c / n) * math.log2(c / n) for c in counts.values())
+    freq = {ch: s.count(ch) for ch in set(s)}
+    n = len(s)
+    return -sum((c / n) * math.log2(c / n) for c in freq.values())
 
 
-def scan_text(text: str, include_ip: bool = False, entropy_threshold: float = 4.1) -> List[Dict[str, str]]:
-    findings: List[Dict[str, str]] = []
-    seen_spans = set()
-    for rule_name, pattern in RULES:
-        if rule_name == "ipv4_address" and not include_ip:
-            continue
-        for match in pattern.finditer(text or ""):
-            val = match.group(0)
-            if rule_name == "email_address" and val.lower() in SAFE_ALLOWLIST_EMAILS:
+def luhn_valid(digits: str) -> bool:
+    if not digits.isdigit() or not (13 <= len(digits) <= 19):
+        return False
+    total = 0
+    rev = digits[::-1]
+    for i, ch in enumerate(rev):
+        d = int(ch)
+        if i % 2 == 1:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return total % 10 == 0
+
+
+def open_pinned_nofollow(root: Path, rel_path: Path) -> bytes:
+    """Walk EVERY path segment from pinned root using openat(O_NOFOLLOW | O_DIRECTORY) to prevent
+    both parent-directory symlink escapes (./subdir -> /etc) and leaf symlink TOCTOU races."""
+    if rel_path.is_absolute():
+        raise PermissionError("Absolute paths outside root are rejected")
+    parts = [p for p in rel_path.parts if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        raise PermissionError("Path traversal rejected")
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    dir_fd = os.open(str(root), dir_flags)
+    try:
+        for seg in parts[:-1]:
+            nxt = os.open(seg, dir_flags, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = nxt
+        fd = os.open(parts[-1], file_flags, dir_fd=dir_fd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise PermissionError("Non-regular file rejected")
+            if st.st_size > MAX_FILE_BYTES:
+                raise ValueError(f"File exceeds fail-closed {MAX_FILE_BYTES} byte limit")
+            chunks = []
+            rem = MAX_FILE_BYTES + 1
+            while rem > 0:
+                buf = os.read(fd, min(65536, rem))
+                if not buf:
+                    break
+                chunks.append(buf)
+                rem -= len(buf)
+            data = b"".join(chunks)
+            if len(data) > MAX_FILE_BYTES:
+                raise ValueError("File grew past byte cap during read")
+            if b"\x00" in data[:4096]:
+                raise ValueError("Binary file rejected")
+            return data
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dir_fd)
+
+
+def scan_text(text: str, allowlist: set[str] | None = None) -> list[dict]:
+    allow = allowlist or set()
+    findings: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for line_no, line in enumerate(text.splitlines(), 1):
+        for rule_name, rx in PROVIDER_PATTERNS:
+            for m in rx.finditer(line):
+                val = m.group(0)
+                if val in allow or (rule_name, val) in seen:
+                    continue
+                seen.add((rule_name, val))
+                findings.append({"line": line_no, "rule": rule_name, "preview": val[:8] + "..."})
+        for m in CONTEXT_ASSIGN_RE.finditer(line):
+            val = m.group(1)
+            if val in allow or UUID_RE.match(val) or HEX_HASH_RE.match(val):
                 continue
-            span = f"{match.start()}:{match.end()}"
-            seen_spans.add(span)
-            masked = val[:4] + "***" + val[-2:] if len(val) > 8 else "***"
-            findings.append({"rule": rule_name, "preview": masked, "span": span})
-
-    for match in ENTROPY_ASSIGN_RE.finditer(text or ""):
-        cand = match.group(1)
-        ent = shannon_entropy(cand)
-        if ent >= entropy_threshold and not cand.startswith("[REDACTED_"):
-            span = f"{match.start(1)}:{match.end(1)}"
-            if span not in seen_spans:
-                masked = cand[:4] + "***" + cand[-2:]
-                findings.append({"rule": f"high_entropy_secret(H={ent:.2f})", "preview": masked, "span": span})
+            if any(fp in val.lower() for fp in ("example", "placeholder", "changeme", "your_", "dummy")):
+                continue
+            if len(val) >= 20 and shannon_entropy(val) >= 3.85:
+                key = ("context_entropy_secret", val)
+                if key not in seen:
+                    seen.add(key)
+                    findings.append({"line": line_no, "rule": "context_entropy_secret", "entropy": round(shannon_entropy(val), 2), "preview": val[:6] + "..."})
+            elif len(val) >= 16 and re.search(r"[A-Za-z]", val) and re.search(r"[0-9]", val) and shannon_entropy(val) >= 3.2:
+                key = ("context_credential", val)
+                if key not in seen:
+                    seen.add(key)
+                    findings.append({"line": line_no, "rule": "context_credential", "entropy": round(shannon_entropy(val), 2), "preview": val[:6] + "..."})
+        for m in CARD_CANDIDATE_RE.finditer(line):
+            val = m.group(0)
+            if val not in allow and luhn_valid(val) and ("luhn_pan", val) not in seen:
+                seen.add(("luhn_pan", val))
+                findings.append({"line": line_no, "rule": "luhn_pan", "preview": val[:4] + "****" + val[-4:]})
     return findings
 
 
-def redact_text(text: str, entropy_threshold: float = 4.1) -> Tuple[str, int]:
-    out = text or ""
-    count = 0
-    for rule_name, pattern in RULES:
-        if rule_name == "ipv4_address":
-            continue
-        def _repl(m: re.Match[str]) -> str:
-            nonlocal count
-            val = m.group(0)
-            if rule_name == "email_address" and val.lower() in SAFE_ALLOWLIST_EMAILS:
-                return val
-            count += 1
-            return f"[REDACTED_{rule_name.upper()}]"
-        out = pattern.sub(_repl, out)
-
-    def _ent_repl(m: re.Match[str]) -> str:
-        nonlocal count
-        cand = m.group(1)
-        if shannon_entropy(cand) >= entropy_threshold and not cand.startswith("[REDACTED_"):
-            count += 1
-            return m.group(0).replace(cand, "[REDACTED_HIGH_ENTROPY]")
-        return m.group(0)
-
-    out = ENTROPY_ASSIGN_RE.sub(_ent_repl, out)
-    return out, count
-
-
-def safe_read_text_nofollow(fp: Path) -> Tuple[str | None, str | None]:
-    """Read UTF-8 text file fail-closed: rejects symlinks (O_NOFOLLOW), >2 MiB files, and binary NUL bytes."""
-    if fp.is_symlink():
-        return None, "symlink_rejected"
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(str(fp), flags)
-    except OSError as exc:
-        return None, f"open_failed:{exc.errno}"
-    try:
-        st = os.fstat(fd)
-        if st.st_size > MAX_FILE_BYTES:
-            return None, f"exceeds_max_bytes:{st.st_size}"
-        raw = os.read(fd, MAX_FILE_BYTES + 1)
-        if b"\x00" in raw:
-            return None, "binary_file_skipped"
-        return raw.decode("utf-8", errors="ignore"), None
-    finally:
-        os.close(fd)
-
-
-def scan_path(target: Path, include_ip: bool = False) -> Dict[str, List[Dict[str, str]]]:
-    report: Dict[str, List[Dict[str, str]]] = {}
-    exts = {".txt", ".md", ".json", ".log", ".yaml", ".yml", ".env", ".py", ".ts", ".js"}
-    files = [target] if target.is_file() else [p for p in target.rglob("*") if not p.is_symlink() and p.is_file() and p.suffix.lower() in exts]
-    for fp in files:
-        content, err = safe_read_text_nofollow(fp)
-        if err or content is None:
-            continue
-        hits = scan_text(content, include_ip=include_ip)
-        if hits:
-            report[str(fp)] = hits
-    return report
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Monosnap redact-check v1.0.0: regex + Shannon-entropy secret & PII gate")
-    parser.add_argument("path", nargs="?", help="File or directory to scan")
-    parser.add_argument("--json", action="store_true", help="Emit JSON output")
-    parser.add_argument("--include-ip", action="store_true", help="Also flag IPv4 addresses")
-    parser.add_argument("--self-test", action="store_true", help="Run built-in unit self-test")
-    args = parser.parse_args()
-
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Monosnap redact-check v1.0.1 Zero-Trust Secret Scanner")
+    ap.add_argument("paths", nargs="*", help="Files or directories inside --root")
+    ap.add_argument("--root", default=".", help="Pinned root directory")
+    ap.add_argument("--self-test", action="store_true", help="Run built-in CISO & symlink security self-test")
+    args = ap.parse_args(argv)
     if args.self_test:
         import tempfile
-        sample = (
-            "Leak test: " + "AKIA" + "IOSFODNN7EXAMPLE, dev@private-corp.io, support@monosnap.ai, "
-            "custom_token=9fA8kQ2mZ7pX4vR1wN6cB3yT5hJ0dL8s"
-        )
-        hits = scan_text(sample)
-        assert len(hits) == 3, f"Expected 3 findings (aws + email + entropy), got {hits}"
-        redacted, n = redact_text(sample)
-        assert n == 3 and "support@monosnap.ai" in redacted and "9fA8kQ2mZ" not in redacted
         with tempfile.TemporaryDirectory() as td:
-            outside = Path(td) / "outside.txt"
-            outside.write_text("ok", encoding="utf-8")
-            sym = Path(td) / "sym.txt"
-            sym.symlink_to(outside)
-            _, err = safe_read_text_nofollow(sym)
-            assert err == "symlink_rejected", f"Expected symlink rejection, got {err}"
-        print("REDACT_CHECK_V100_SELF_TEST_PASS findings=3 entropy_caught=1 symlink_rejected=1 allowlist_ok=1")
+            root = Path(td)
+            outside = Path(td + "_outside")
+            outside.mkdir(exist_ok=True)
+            (outside / "secret.txt").write_text("AK" + "IAIOSFODNN7EXAMPLE", encoding="utf-8")
+            # Test 1: parent directory symlink escape MUST be blocked by openat(O_NOFOLLOW|O_DIRECTORY)
+            (root / "sublink").symlink_to(outside)
+            parent_blocked = False
+            try:
+                open_pinned_nofollow(root, Path("sublink/secret.txt"))
+            except (OSError, PermissionError):
+                parent_blocked = True
+            # Test 2: leaf symlink MUST be blocked
+            (root / "leaf.txt").symlink_to(outside / "secret.txt")
+            leaf_blocked = False
+            try:
+                open_pinned_nofollow(root, Path("leaf.txt"))
+            except (OSError, PermissionError):
+                leaf_blocked = True
+            # Test 3: UUID and SHA-256 MUST produce 0 false positives, real secrets MUST be caught
+            sample = (
+                "req_id = 550e8400-e29b-41d4-a716-446655440000\n"
+                "sha256 = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n"
+                "aws_key = " + "AK" + "IA1234567890ABCDEF\n"
+                "api_secret = \"v9K!mQ2pX7#rT4zL8nW5cB1yD6fH0j\"\n"
+            )
+            fnds = scan_text(sample)
+            outside_f = outside / "secret.txt"
+            outside_f.unlink()
+            outside.rmdir()
+            assert parent_blocked, "Parent dir symlink was NOT blocked!"
+            assert leaf_blocked, "Leaf symlink was NOT blocked!"
+            assert len(fnds) == 2, f"Expected 2 true findings (0 FP on UUID/SHA256), got {fnds}"
+            print(f"REDACT_CHECK_V101_SELF_TEST_PASS parent_symlink_blocked=1 leaf_symlink_blocked=1 findings={len(fnds)} uuid_sha_fp=0")
         return 0
-
-    if not args.path:
-        hits = scan_text(sys.stdin.read(), include_ip=args.include_ip)
-        print(json.dumps({"findings": hits, "count": len(hits)}, indent=2) if args.json else f"findings={len(hits)}")
-        return 1 if hits else 0
-
-    res = scan_path(Path(args.path), include_ip=args.include_ip)
-    total = sum(len(v) for v in res.values())
-    if args.json:
-        print(json.dumps({"files_with_findings": len(res), "total_findings": total, "details": res}, indent=2))
-    else:
-        for fp, hits in res.items():
-            print(f"FAIL {fp}: {len(hits)} finding(s)")
-        if total == 0:
-            print("PASS: 0 secret/PII findings")
-    return 1 if total > 0 else 0
+    root = Path(args.root).resolve()
+    all_findings = []
+    for raw in args.paths:
+        p = Path(raw)
+        rel = p.resolve().relative_to(root) if p.is_absolute() else p
+        text = open_pinned_nofollow(root, rel).decode("utf-8", errors="replace")
+        for f in scan_text(text):
+            f["file"] = str(rel)
+            all_findings.append(f)
+    print(json.dumps({"findings": all_findings, "count": len(all_findings)}, indent=2))
+    return 1 if all_findings else 0
 
 
 if __name__ == "__main__":

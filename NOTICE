@@ -1,0 +1,15 @@
+Monosnap Open Ecosystem — NOTICE & Trademark Policy
+Copyright (c) 2026 Kirr Simakovs / FractalOps.ai (https://fractalops.ai) & Monosnap.ai (https://monosnap.ai).
+
+1. Open-Source Scope:
+   This repository contains standalone, local-first MIT utilities (`redact-check`, `monosnap-mcp`, `byo-cloud-check`)
+   that operate strictly client-side with zero telemetry and zero network sockets.
+
+2. Proprietary Hosted & Commercial Boundary:
+   Hosted Monosnap Cloud control plane, team SSO/SCIM governance, signed capability URL minting,
+   ClickHouse analytics, and commercial macOS/Windows/Linux binaries remain proprietary IP of Monosnap Inc.
+   and are NOT licensed under this repository.
+
+3. Trademark Policy:
+   The names "Monosnap", "Monosnap.ai", "FractalOps", "FractalOps.ai", and associated logos are trademarks
+   of their respective owners. Forks must use a distinct project name and must not imply official endorsement.
