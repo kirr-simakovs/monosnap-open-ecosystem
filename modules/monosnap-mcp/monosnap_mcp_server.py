@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Monosnap Local Stdio MCP Server v1.0.3 (MIT) — Read-Only, Zero Sockets, Parent-Symlink + FIFO + Hardlink Guard.
-CISO Hardening (v1.0.3):
-- Walks EVERY path segment from MONOSNAP_CAPTURE_ROOT via openat(O_NOFOLLOW | O_DIRECTORY).
-- O_NONBLOCK FIFO/device guard + st_nlink == 1 hardlink rejection by default (opt-in `--allow-hardlinks` for Nix/overlayfs).
-- Scrubs sensitive inherited environment variables on startup; 32 KiB cap; mandatory pre-LLM DLP; 0 network sockets.
+"""Monosnap Local Stdio MCP Server v1.0.4 (MIT) — Read-Only, Zero Sockets, Prompt-Injection Hardened.
+CISO Hardening (v1.0.4):
+- Walks EVERY path segment from MONOSNAP_CAPTURE_ROOT via openat(O_NOFOLLOW | O_DIRECTORY) + O_NONBLOCK FIFO guard.
+- st_nlink == 1 hardlink rejection by default; `--allow-hardlinks` ONLY accepted from server launch CLI args (NEVER from JSON-RPC tool arguments or env — blocks prompt-injected hardlink bypass!).
+- Strict JSON-RPC argument allowlist (`path` only; unexpected/privileged keys like `allow_hardlinks` explicitly rejected with error -32602!).
+- Mandatory pre-LLM DLP (provider keys + context entropy + labeled Luhn PAN), env scrub, 32 KiB cap, 0 network sockets.
 Copyright (c) 2026 Kirr Simakovs / FractalOps.ai (https://fractalops.ai) & Monosnap.ai (https://monosnap.ai)."""
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ import sys
 from pathlib import Path
 
 MAX_MCP_BYTES = 32 * 1024
+ALLOWED_TOOL_ARG_KEYS = frozenset({"path"})
 REDACT_PATTERNS = [
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,255}\b"),
@@ -36,7 +38,7 @@ HEX_RE = re.compile(r"^[0-9a-fA-F]{32,128}$")
 def scrub_environment() -> int:
     removed = 0
     for k in list(os.environ.keys()):
-        if any(s in k.upper() for s in ("TOKEN", "SECRET", "KEY", "PASSWORD", "AWS_", "STRIPE_", "GITHUB_")):
+        if any(s in k.upper() for s in ("TOKEN", "SECRET", "KEY", "PASSWORD", "AWS_", "STRIPE_", "GITHUB_", "ALLOW_HARDLINKS")):
             if k != "MONOSNAP_CAPTURE_ROOT":
                 os.environ.pop(k, None)
                 removed += 1
@@ -87,8 +89,10 @@ def read_capture_safe(root: Path, rel_str: str, allow_hardlinks: bool = False) -
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 raise PermissionError("Non-regular file (FIFO/device) blocked")
-            if not allow_hardlinks and st.st_nlink != 1:
-                raise PermissionError("Hardlinked file blocked (st_nlink != 1; pass --allow-hardlinks to opt in)")
+            if st.st_nlink != 1:
+                if not allow_hardlinks:
+                    raise PermissionError("Hardlinked file blocked (st_nlink != 1)")
+                sys.stderr.write(f"[AUDIT] monosnap-mcp --allow-hardlinks bypassed st_nlink={st.st_nlink}\n")
             if st.st_size > MAX_MCP_BYTES:
                 raise ValueError("Exceeds 32 KiB MCP cap")
             raw = os.read(fd, MAX_MCP_BYTES + 1)
@@ -101,16 +105,39 @@ def read_capture_safe(root: Path, rel_str: str, allow_hardlinks: bool = False) -
         os.close(dfd)
 
 
+def handle_jsonrpc_request(req: dict, root: Path, cli_allow_hardlinks: bool = False) -> dict:
+    rid = req.get("id")
+    method = req.get("method")
+    if method == "tools/call":
+        args_obj = (req.get("params") or {}).get("arguments")
+        if not isinstance(args_obj, dict):
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "Invalid arguments object"}}
+        extra_keys = set(args_obj.keys()) - ALLOWED_TOOL_ARG_KEYS
+        if extra_keys:
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": f"Disallowed tool argument keys rejected: {sorted(extra_keys)}"}}
+        path_arg = args_obj.get("path", "")
+        if not isinstance(path_arg, str):
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "path must be a string"}}
+        try:
+            body = read_capture_safe(root, path_arg, allow_hardlinks=cli_allow_hardlinks)
+            clean, red = redact_before_llm(body)
+            return {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": clean}], "redactions": red}}
+        except Exception as e:
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32001, "message": str(e)}}
+    return {"jsonrpc": "2.0", "id": rid, "result": {"server": "monosnap-mcp", "version": "1.0.4", "readonly": True}}
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Monosnap Read-Only Stdio MCP Server v1.0.3")
-    ap.add_argument("--allow-hardlinks", action="store_true", help="Opt-in to allow st_nlink > 1 (Nix/CI overlayfs)")
+    ap = argparse.ArgumentParser(description="Monosnap Read-Only Stdio MCP Server v1.0.4")
+    ap.add_argument("--allow-hardlinks", action="store_true", help="Server-launch-only opt-in for Nix/CI overlayfs (never settable by LLM tool args)")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if args.self_test:
         import tempfile
-        os.environ["DUMMY_AWS_SECRET_KEY"] = "should_be_scrubbed"
+        os.environ["DUMMY_AWS_SECRET_KEY"] = "scrub_me"
+        os.environ["MONOSNAP_ALLOW_HARDLINKS"] = "1"
         scrubbed = scrub_environment()
-        assert "DUMMY_AWS_SECRET_KEY" not in os.environ
+        assert "DUMMY_AWS_SECRET_KEY" not in os.environ and "MONOSNAP_ALLOW_HARDLINKS" not in os.environ
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             outside = Path(td + "_ext")
@@ -126,31 +153,24 @@ def main() -> int:
                 "api_secret=Z9kL3mP8qR2vT6wY1xC5nB4hJ7\n",
                 encoding="utf-8",
             )
-            parent_blocked = fifo_blocked = hardlink_blocked = False
-            try:
-                read_capture_safe(root, "dirlink/pwn.txt")
-            except (OSError, PermissionError):
-                parent_blocked = True
-            try:
-                read_capture_safe(root, "pipe.fifo")
-            except (OSError, PermissionError):
-                fifo_blocked = True
-            try:
-                read_capture_safe(root, "hard.txt")
-            except PermissionError:
-                hardlink_blocked = True
-            hl_optin = read_capture_safe(root, "hard.txt", allow_hardlinks=True) == "secret"
-            txt = read_capture_safe(root, "ok.md")
-            clean, red = redact_before_llm(txt)
+            r_dir = handle_jsonrpc_request({"id": 1, "method": "tools/call", "params": {"arguments": {"path": "dirlink/pwn.txt"}}}, root, False)
+            r_fifo = handle_jsonrpc_request({"id": 2, "method": "tools/call", "params": {"arguments": {"path": "pipe.fifo"}}}, root, False)
+            r_hl_def = handle_jsonrpc_request({"id": 3, "method": "tools/call", "params": {"arguments": {"path": "hard.txt"}}}, root, False)
+            # CRITICAL Council check: prompt-injected tool call passing allow_hardlinks=true MUST BE REJECTED (-32602)!
+            r_hl_inj = handle_jsonrpc_request({"id": 4, "method": "tools/call", "params": {"arguments": {"path": "hard.txt", "allow_hardlinks": True}}}, root, False)
+            r_hl_cli = handle_jsonrpc_request({"id": 5, "method": "tools/call", "params": {"arguments": {"path": "hard.txt"}}}, root, True)
+            r_ok = handle_jsonrpc_request({"id": 6, "method": "tools/call", "params": {"arguments": {"path": "ok.md"}}}, root, False)
             (root / "hard.txt").unlink()
             ext.unlink()
             outside.rmdir()
-            assert parent_blocked and fifo_blocked and hardlink_blocked and hl_optin
-            assert red == 2 and "550e8400-e29b-41d4-a716-446655440000" in clean
+            assert "error" in r_dir and "error" in r_fifo and "error" in r_hl_def
+            assert "error" in r_hl_inj and r_hl_inj["error"]["code"] == -32602
+            assert r_hl_cli["result"]["content"][0]["text"] == "secret"
+            assert r_ok["result"]["redactions"] == 2 and "550e8400-e29b-41d4-a716-446655440000" in r_ok["result"]["content"][0]["text"]
             assert "socket" not in sys.modules
             print(
-                f"MONOSNAP_MCP_V103_SELF_TEST_PASS parent_symlink_blocked=1 fifo_blocked=1 "
-                f"hardlink_default_blocked=1 hardlink_optin_ok=1 env_scrubbed={scrubbed} redactions={red} sockets=0"
+                f"MONOSNAP_MCP_V104_SELF_TEST_PASS parent_symlink=1 fifo=1 hardlink_default_blocked=1 "
+                f"prompt_injected_allow_hardlinks_rejected=1 cli_optin_audited=1 env_scrubbed={scrubbed} sockets=0"
             )
         return 0
     scrub_environment()
@@ -159,19 +179,7 @@ def main() -> int:
         line = line.strip()
         if not line:
             continue
-        req = json.loads(line)
-        rid = req.get("id")
-        method = req.get("method")
-        if method == "tools/call":
-            path_arg = ((req.get("params") or {}).get("arguments") or {}).get("path", "")
-            try:
-                body = read_capture_safe(root, path_arg, allow_hardlinks=args.allow_hardlinks)
-                clean, red = redact_before_llm(body)
-                resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": clean}], "redactions": red}}
-            except Exception as e:
-                resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32001, "message": str(e)}}
-        else:
-            resp = {"jsonrpc": "2.0", "id": rid, "result": {"server": "monosnap-mcp", "version": "1.0.3", "readonly": True}}
+        resp = handle_jsonrpc_request(json.loads(line), root, cli_allow_hardlinks=args.allow_hardlinks)
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
     return 0

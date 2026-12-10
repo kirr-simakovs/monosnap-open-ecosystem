@@ -1,4 +1,4 @@
-name: CISO Hardening & Real ClickHouse 24.8 Chaos CI
+name: CISO Hardening & Real ClickHouse 24.8 50K + SIGKILL Chaos CI
 
 on:
   push:
@@ -25,21 +25,27 @@ jobs:
       - name: Verify release checksums (CHECKSUMS.sha256)
         run: sha256sum -c CHECKSUMS.sha256
 
-      - name: Run redact-check v1.0.3 CISO self-test (openat O_NOFOLLOW, O_NONBLOCK FIFO, hardlink guard)
+      - name: Run redact-check v1.0.4 CISO self-test
         run: python3 modules/redact-check/redact_check.py --self-test
 
-      - name: Run monosnap-mcp v1.0.3 CISO self-test (zero sockets, env scrub, pre-LLM DLP)
+      - name: Run monosnap-mcp v1.0.4 prompt-injection & CISO self-test
         run: python3 modules/monosnap-mcp/monosnap_mcp_server.py --self-test
 
-      - name: Run 600-case benchmark (95% Wilson CIs)
-        run: python3 benchmarks/secret_corpus_benchmark.py
-
-      - name: Run 300-case external-format CredData/TruffleHog holdout + unlabeled-PAN ablation
-        run: python3 benchmarks/external_holdout_creddata_trufflehog.py
-
-      - name: Boot REAL ClickHouse 24.8-alpine Docker container
+      - name: Run HuggingFace smolagents & LangChain/CrewAI adapter self-tests
         run: |
-          docker run -d --name ch248             -p 127.0.0.1:8123:8123             -e CLICKHOUSE_USER=default             -e CLICKHOUSE_PASSWORD=ci_ephemeral_pass_248             -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1             clickhouse/clickhouse-server:24.8-alpine
+          python3 skills/huggingface-smolagents-monosnap-tool/monosnap_smolagent_tool.py
+          python3 skills/langchain-crewai-monosnap-mcp/adapter.py
+
+      - name: Run 600-case + 300-case regression suites & 200-case INDEPENDENT unseen holdout
+        run: |
+          python3 benchmarks/secret_corpus_benchmark.py
+          python3 benchmarks/external_holdout_creddata_trufflehog.py
+          python3 benchmarks/independent_holdout_v104.py
+
+      - name: Boot REAL ClickHouse 24.8-alpine container (with persistent volume for SIGKILL test)
+        run: |
+          mkdir -p /tmp/ch248_data
+          docker run -d --name ch248             -p 127.0.0.1:8123:8123             -v /tmp/ch248_data:/var/lib/clickhouse             -e CLICKHOUSE_USER=default             -e CLICKHOUSE_PASSWORD=ci_ephemeral_pass_248             -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1             clickhouse/clickhouse-server:24.8-alpine
           for i in $(seq 1 30); do
             if curl -sf http://127.0.0.1:8123/ping; then
               echo "ClickHouse 24.8-alpine READY"
@@ -50,12 +56,29 @@ jobs:
           docker logs ch248
           exit 1
 
-      - name: Run REAL ClickHouse 24.8 async_insert + sipHash64 + ReplacingMergeTree chaos suite
+      - name: Run REAL ClickHouse 24.8 50,000-row Dual-Hash (XOR+SUM+COUNT) & >300s Gap Detector
         env:
           CLICKHOUSE_URL: http://127.0.0.1:8123
           CLICKHOUSE_USER: default
           CLICKHOUSE_PASSWORD: ci_ephemeral_pass_248
-        run: python3 benchmarks/clickhouse_248_live_chaos.py
+        run: python3 benchmarks/clickhouse_248_live_chaos.py --mode=scale
+
+      - name: Run REAL SIGKILL Fault-Injection mid-async_insert (`docker kill -s KILL ch248`)
+        env:
+          CLICKHOUSE_URL: http://127.0.0.1:8123
+          CLICKHOUSE_USER: default
+          CLICKHOUSE_PASSWORD: ci_ephemeral_pass_248
+        run: |
+          python3 benchmarks/clickhouse_248_live_chaos.py --mode=crash-seed
+          docker kill -s KILL ch248
+          docker start ch248
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8123/ping; then
+              break
+            fi
+            sleep 1
+          done
+          python3 benchmarks/clickhouse_248_live_chaos.py --mode=crash-verify
 
       - name: Stop ClickHouse container
         if: always()

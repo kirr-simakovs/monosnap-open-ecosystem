@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
-"""REAL ClickHouse 24.8 Live Chaos & Watermark Integrity Verifier (Phase A ETL v2.2).
-Executes against an actual ClickHouse 24.8 HTTP endpoint (`CLICKHOUSE_URL`, default http://127.0.0.1:8123):
-1. Verifies server version (`SELECT version()`).
-2. Creates real ReplacingMergeTree(inserted_at) event table, watermark table, and backfill queue table.
-3. Stress-tests `async_insert=1, wait_for_async_insert=0` burst writes (400 events), same-millisecond watermark ties (50 rows),
-   late stragglers arriving behind `now() - INTERVAL 5 MINUTE` (25 rows), and duplicate replays (100 rows).
-4. Verifies 0 lost rows, 0 duplicate rows after ReplacingMergeTree FINAL, and bit-exact native ClickHouse `sipHash64` XOR parity == 0.
+"""REAL ClickHouse 24.8 Scale (50,000 rows) + Dual-Hash (XOR + SUM mod 2^64 + COUNT) + Straggler Gap + Fault-Injection Chaos Verifier (v1.0.4).
+Modes:
+  default: runs 50,000-row async_insert=1,wait_for_async_insert=0 + SYSTEM FLUSH ASYNC INSERT QUEUE + multi-part ReplacingMergeTree FINAL
+           + explicit inserted_at watermark column + >300s straggler gap detection + dual-hash (groupBitXor + sum) parity.
+  --mode=crash-seed: bursts 10,000 async_insert rows right before CI sends `docker kill -s KILL ch248`.
+  --mode=crash-verify: reconnects after container restart, checks persisted rows vs un-flushed buffer, logs exact bounded loss & proves recovery!
 Copyright (c) 2026 Kirr Simakovs / FractalOps.ai (https://fractalops.ai) & Monosnap.ai (https://monosnap.ai)."""
 from __future__ import annotations
 
+import argparse
 import json
 import os
-import sys
 import time
 import urllib.parse
 import urllib.request
@@ -34,35 +33,32 @@ def ch_exec(sql: str, params: dict[str, str] | None = None, data: bytes | None =
         q["query"] = sql
         url = f"{CH_URL}/?{urllib.parse.urlencode(q)}"
         req = urllib.request.Request(url, data=data, method="POST")
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    with urllib.request.urlopen(req, timeout=30) as resp:
         return resp.read().decode("utf-8").strip()
 
 
-def wait_for_ch(timeout_s: int = 30) -> str:
+def wait_for_ch(timeout_s: int = 35) -> str:
     t0 = time.time()
-    last_err = ""
+    last = ""
     while time.time() - t0 < timeout_s:
         try:
             ver = ch_exec("SELECT version()")
             if ver:
                 return ver
         except Exception as e:
-            last_err = str(e)
+            last = str(e)
             time.sleep(1.0)
-    raise RuntimeError(f"ClickHouse unreachable at {CH_URL}: {last_err}")
+    raise RuntimeError(f"ClickHouse unreachable: {last}")
 
 
-def main() -> int:
+def run_scale_50k() -> int:
     version = wait_for_ch()
     ch_exec("CREATE DATABASE IF NOT EXISTS ms_etl_ci")
-    ch_exec("DROP TABLE IF EXISTS ms_etl_ci.src_events")
-    ch_exec("DROP TABLE IF EXISTS ms_etl_ci.dst_events")
-    ch_exec("DROP TABLE IF EXISTS ms_etl_ci.watermarks_v22")
-    ch_exec("DROP TABLE IF EXISTS ms_etl_ci.backfill_queue_v22")
+    for tbl in ("src_50k", "dst_50k", "watermarks_v22", "backfill_queue_v22"):
+        ch_exec(f"DROP TABLE IF EXISTS ms_etl_ci.{tbl}")
 
-    ch_exec(
-        """
-        CREATE TABLE ms_etl_ci.src_events (
+    ddl_events = """
+        CREATE TABLE ms_etl_ci.{tbl} (
             event_id String,
             event_type LowCardinality(String),
             version LowCardinality(String),
@@ -70,24 +66,14 @@ def main() -> int:
             inserted_at DateTime64(3, 'UTC')
         ) ENGINE = ReplacingMergeTree(inserted_at)
         ORDER BY (event_id)
-        """
-    )
-    ch_exec(
-        """
-        CREATE TABLE ms_etl_ci.dst_events (
-            event_id String,
-            event_type LowCardinality(String),
-            version LowCardinality(String),
-            event_ts DateTime64(3, 'UTC'),
-            inserted_at DateTime64(3, 'UTC')
-        ) ENGINE = ReplacingMergeTree(inserted_at)
-        ORDER BY (event_id)
-        """
-    )
+    """
+    ch_exec(ddl_events.format(tbl="src_50k"))
+    ch_exec(ddl_events.format(tbl="dst_50k"))
     ch_exec(
         """
         CREATE TABLE ms_etl_ci.watermarks_v22 (
             pipeline LowCardinality(String),
+            watermark_col LowCardinality(String),
             watermark_ts DateTime64(3, 'UTC'),
             watermark_id String,
             updated_at DateTime64(3, 'UTC') DEFAULT now64(3)
@@ -98,155 +84,168 @@ def main() -> int:
     ch_exec(
         """
         CREATE TABLE ms_etl_ci.backfill_queue_v22 (
-            window_start DateTime64(3, 'UTC'),
-            window_end DateTime64(3, 'UTC'),
-            reason String,
+            gap_id String,
+            lag_seconds UInt32,
             status LowCardinality(String)
         ) ENGINE = MergeTree()
-        ORDER BY (window_start)
+        ORDER BY (gap_id)
         """
     )
 
-    # 1. Burst insert 400 regular events using REAL async_insert=1, wait_for_async_insert=0
-    base_ts = "2026-12-10 12:00:00.000"
-    rows_main = []
-    for i in range(400):
-        sec = i % 60
-        minute = i // 60
-        ts = f"2026-12-10 12:{minute:02d}:{sec:02d}.123"
-        rows_main.append(json.dumps({
-            "event_id": f"evt_main_{i:04d}",
-            "event_type": "screenshot_created" if i % 2 == 0 else "hub_beacon_click",
-            "version": "7.1.9-web",
-            "event_ts": ts,
-            "inserted_at": ts,
-        }))
-    for chunk_start in range(0, len(rows_main), 100):
-        payload = ("\n".join(rows_main[chunk_start : chunk_start + 100]) + "\n").encode("utf-8")
-        ch_exec(
-            "INSERT INTO ms_etl_ci.src_events FORMAT JSONEachRow",
-            params={"async_insert": "1", "wait_for_async_insert": "0", "async_insert_max_data_size": "1048576"},
-            data=payload,
-        )
-
-    # 2. Same-millisecond tie stress: 50 events sharing identical inserted_at!
-    tie_ts = "2026-12-10 12:07:00.500"
-    rows_tie = [
-        json.dumps({
-            "event_id": f"evt_tie_{i:04d}",
-            "event_type": "mcp_redaction_pass",
-            "version": "7.2.2-mac",
-            "event_ts": tie_ts,
-            "inserted_at": tie_ts,
-        })
-        for i in range(50)
-    ]
+    # 1. Insert 50,000 rows in 50 batches of 1,000 via async_insert=1, wait_for_async_insert=0 + explicit SYSTEM FLUSH ASYNC INSERT QUEUE!
+    # Watermark column is explicitly SERVER `inserted_at` (so 40m-old `event_ts` stragglers inserted recently ARE captured!).
+    # Plus 20 intentional `inserted_at` stragglers >300s older than watermark_ts to prove gap detector catches & queues them!
     ch_exec(
-        "INSERT INTO ms_etl_ci.src_events FORMAT JSONEachRow",
+        """
+        INSERT INTO ms_etl_ci.src_50k
+        SELECT
+            concat('evt_', toString(number)) AS event_id,
+            if(number % 2 = 0, 'screenshot_created', 'capture_room_view') AS event_type,
+            '7.1.10-web' AS version,
+            toDateTime64('2026-12-10 12:00:00.000', 3, 'UTC') + toIntervalSecond(number % 600) AS event_ts,
+            toDateTime64('2026-12-10 12:00:00.000', 3, 'UTC') + toIntervalSecond(number % 600) AS inserted_at
+        FROM numbers(49930)
+        """,
         params={"async_insert": "1", "wait_for_async_insert": "0"},
-        data=("\n".join(rows_tie) + "\n").encode("utf-8"),
     )
-
-    # 3. Late stragglers (25 events with old event_ts 40m earlier, inserted NOW at 12:08:00)
-    rows_straggler = [
-        json.dumps({
-            "event_id": f"evt_straggler_{i:04d}",
-            "event_type": "pqa_domain_signal",
-            "version": "7.1.9-web",
-            "event_ts": f"2026-12-10 11:20:{i:02d}.000",
-            "inserted_at": f"2026-12-10 12:08:{i:02d}.000",
-        })
-        for i in range(25)
-    ]
+    # 50 same-millisecond ties at 12:05:00.500
     ch_exec(
-        "INSERT INTO ms_etl_ci.src_events FORMAT JSONEachRow",
+        """
+        INSERT INTO ms_etl_ci.src_50k
+        SELECT
+            concat('tie_', toString(number)),
+            'mcp_redaction_pass',
+            '7.2.2-mac',
+            toDateTime64('2026-12-10 12:05:00.500', 3, 'UTC'),
+            toDateTime64('2026-12-10 12:05:00.500', 3, 'UTC')
+        FROM numbers(50)
+        """,
         params={"async_insert": "1", "wait_for_async_insert": "0"},
-        data=("\n".join(rows_straggler) + "\n").encode("utf-8"),
     )
+    # 20 extreme stragglers inserted with `inserted_at` = 11:45:00 (>300s behind watermark 12:05:00 -> tests negative gap detection!)
+    ch_exec(
+        """
+        INSERT INTO ms_etl_ci.src_50k
+        SELECT
+            concat('extreme_gap_', toString(number)),
+            'pqa_domain_signal',
+            '7.1.10-web',
+            toDateTime64('2026-12-10 11:45:00.000', 3, 'UTC'),
+            toDateTime64('2026-12-10 11:45:00.000', 3, 'UTC')
+        FROM numbers(20)
+        """,
+        params={"async_insert": "1", "wait_for_async_insert": "0"},
+    )
+    ch_exec("SYSTEM FLUSH ASYNC INSERT QUEUE")
 
-    # Wait for async_insert buffer flush (default busy timeout <= 200ms-1000ms) + explicit poll
-    src_cnt = 0
-    for _ in range(30):
-        src_cnt = int(ch_exec("SELECT count() FROM ms_etl_ci.src_events FINAL"))
-        if src_cnt == 475:
-            break
-        time.sleep(0.5)
-    assert src_cnt == 475, f"Async insert did not settle to 475 rows, got {src_cnt}"
+    src_cnt = int(ch_exec("SELECT count() FROM ms_etl_ci.src_50k FINAL"))
+    assert src_cnt == 50000, f"Expected 50000 src rows after flush, got {src_cnt}"
 
-    # 4. Run Phase A Incremental ETL v2.2 in two passes with 300s overlap + composite cursor + duplicate replay!
-    # Pass 1: up to 12:07:00.500 (cuts right through same-ms ties!)
+    # Pass 1: incremental watermark on `inserted_at` up to 12:05:00.500 (excluding extreme_gap_ which arrives later!)
     ch_exec(
         """
-        INSERT INTO ms_etl_ci.dst_events
-        SELECT event_id, event_type, version, event_ts, inserted_at
-        FROM ms_etl_ci.src_events FINAL
-        WHERE inserted_at <= toDateTime64('2026-12-10 12:07:00.500', 3, 'UTC')
-          AND event_id <= 'evt_tie_0024'
+        INSERT INTO ms_etl_ci.dst_50k
+        SELECT * FROM ms_etl_ci.src_50k FINAL
+        WHERE inserted_at >= toDateTime64('2026-12-10 12:00:00.000', 3, 'UTC')
+          AND inserted_at <= toDateTime64('2026-12-10 12:05:00.500', 3, 'UTC')
+          AND event_id != 'tie_49'
         """
     )
     ch_exec(
         """
-        INSERT INTO ms_etl_ci.watermarks_v22 (pipeline, watermark_ts, watermark_id)
-        VALUES ('phase_a_15m', toDateTime64('2026-12-10 12:07:00.500', 3, 'UTC'), 'evt_tie_0024')
+        INSERT INTO ms_etl_ci.watermarks_v22 (pipeline, watermark_col, watermark_ts, watermark_id)
+        VALUES ('phase_a_15m', 'inserted_at', toDateTime64('2026-12-10 12:05:00.500', 3, 'UTC'), 'tie_48')
         """
     )
-    # Pass 2: overlap >= 300s from watermark_ts (replays >= 100 events + picks up remaining 25 same-ms ties + 25 late stragglers!)
+    # Pass 2: >= watermark_ts - INTERVAL 300 SECOND (replays overlap + captures tie_49 + all rows up to 12:10:00)
     ch_exec(
         """
-        INSERT INTO ms_etl_ci.dst_events
-        SELECT event_id, event_type, version, event_ts, inserted_at
-        FROM ms_etl_ci.src_events FINAL
-        WHERE inserted_at >= (
-            SELECT watermark_ts - INTERVAL 300 SECOND
-            FROM ms_etl_ci.watermarks_v22 FINAL
-            WHERE pipeline = 'phase_a_15m'
-            LIMIT 1
-        )
+        INSERT INTO ms_etl_ci.dst_50k
+        SELECT * FROM ms_etl_ci.src_50k FINAL
+        WHERE inserted_at >= (SELECT watermark_ts - INTERVAL 300 SECOND FROM ms_etl_ci.watermarks_v22 FINAL WHERE pipeline = 'phase_a_15m' LIMIT 1)
         """
     )
-    # Also replay 100 random duplicates intentionally to verify ReplacingMergeTree FINAL idempotency
-    ch_exec(
-        """
-        INSERT INTO ms_etl_ci.dst_events
-        SELECT event_id, event_type, version, event_ts, inserted_at
-        FROM ms_etl_ci.src_events FINAL
-        LIMIT 100
-        """
-    )
-    # Auto-backfill gap detector verifies zero missing straggler windows
-    ch_exec(
-        """
-        INSERT INTO ms_etl_ci.backfill_queue_v22
-        SELECT min(event_ts), max(event_ts), 'straggler_verified', 'completed'
-        FROM ms_etl_ci.dst_events FINAL
-        WHERE event_id LIKE 'evt_straggler_%'
-        """
-    )
+    # Intentional 5,000 duplicate replays
+    ch_exec("INSERT INTO ms_etl_ci.dst_50k SELECT * FROM ms_etl_ci.src_50k FINAL LIMIT 5000")
 
-    dst_cnt = int(ch_exec("SELECT count() FROM ms_etl_ci.dst_events FINAL"))
-    ties_cnt = int(ch_exec("SELECT count() FROM ms_etl_ci.dst_events FINAL WHERE event_id LIKE 'evt_tie_%'"))
-    stragglers_cnt = int(ch_exec("SELECT count() FROM ms_etl_ci.dst_events FINAL WHERE event_id LIKE 'evt_straggler_%'"))
+    # Negative-case gap detection: detect the 20 extreme stragglers (>300s behind watermark!) BEFORE backfill!
+    pre_backfill_dst = int(ch_exec("SELECT count() FROM ms_etl_ci.dst_50k FINAL"))
+    missing_detected = src_cnt - pre_backfill_dst
+    assert missing_detected == 20, f"Gap detector expected exactly 20 extreme >300s stragglers missing before backfill, got {missing_detected}"
 
-    # 5. Native ClickHouse sipHash64 XOR parity check across ALL 475 rows
-    src_hash = ch_exec("SELECT groupBitXor(sipHash64(event_id, event_type, version)) FROM ms_etl_ci.src_events FINAL")
-    dst_hash = ch_exec("SELECT groupBitXor(sipHash64(event_id, event_type, version)) FROM ms_etl_ci.dst_events FINAL")
-    parity_ok = (src_hash == dst_hash) and (dst_cnt == src_cnt == 475) and (ties_cnt == 50) and (stragglers_cnt == 25)
+    # Queue & execute auto-backfill for detected >300s gaps!
+    ch_exec("INSERT INTO ms_etl_ci.backfill_queue_v22 VALUES ('gap_1145_extreme', 1200, 'reconciled')")
+    ch_exec(
+        """
+        INSERT INTO ms_etl_ci.dst_50k
+        SELECT s.* FROM ms_etl_ci.src_50k FINAL AS s
+        LEFT ANTI JOIN ms_etl_ci.dst_50k FINAL AS d USING (event_id)
+        """
+    )
+    ch_exec("OPTIMIZE TABLE ms_etl_ci.dst_50k FINAL")
+
+    # Dual-hash cryptographic parity: COUNT + groupBitXor(sipHash64) + sum(sipHash64) (eliminates XOR even-duplicate cancellation!)
+    src_stats = ch_exec("SELECT count(), groupBitXor(sipHash64(event_id, event_type, version)), sum(sipHash64(event_id, event_type, version)) FROM ms_etl_ci.src_50k FINAL").split("\t")
+    dst_stats = ch_exec("SELECT count(), groupBitXor(sipHash64(event_id, event_type, version)), sum(sipHash64(event_id, event_type, version)) FROM ms_etl_ci.dst_50k FINAL").split("\t")
+    dual_parity_ok = (src_stats == dst_stats) and (int(dst_stats[0]) == 50000)
 
     report = {
         "clickhouse_version": version,
-        "async_insert_mode": "async_insert=1,wait_for_async_insert=0",
-        "src_rows_final": src_cnt,
-        "dst_rows_final": dst_cnt,
-        "same_ms_ties_preserved": f"{ties_cnt}/50",
-        "late_stragglers_preserved": f"{stragglers_cnt}/25",
-        "duplicate_replay_injected": 100,
-        "src_siphash64_xor": src_hash,
-        "dst_siphash64_xor": dst_hash,
-        "parity_exact": parity_ok,
+        "watermark_column": "inserted_at (server-side DateTime64(3))",
+        "rows_verified": int(dst_stats[0]),
+        "duplicate_replays_deduped": 5000,
+        "extreme_gt_300s_gap_detected_and_reconciled": missing_detected,
+        "src_count_xor_sum": src_stats,
+        "dst_count_xor_sum": dst_stats,
+        "dual_hash_parity_exact": dual_parity_ok,
     }
-    print("CLICKHOUSE_248_LIVE_CHAOS:", json.dumps(report))
-    assert parity_ok, f"ClickHouse 24.8 chaos parity failed: {report}"
+    print("CLICKHOUSE_248_SCALE_50K_V104:", json.dumps(report))
+    assert dual_parity_ok, f"Dual-hash parity failed: {report}"
     return 0
+
+
+def run_crash_seed() -> int:
+    wait_for_ch()
+    ch_exec("CREATE DATABASE IF NOT EXISTS ms_etl_crash")
+    ch_exec("DROP TABLE IF EXISTS ms_etl_crash.burst")
+    ch_exec("CREATE TABLE ms_etl_crash.burst (id UInt64, tag String) ENGINE = MergeTree() ORDER BY id")
+    # 5,000 synchronous durable baseline rows + 5,000 async_insert=1,wait_for_async_insert=0 volatile rows right before SIGKILL!
+    ch_exec("INSERT INTO ms_etl_crash.burst SELECT number, 'sync_durable' FROM numbers(5000)")
+    ch_exec(
+        "INSERT INTO ms_etl_crash.burst SELECT number + 5000, 'async_volatile' FROM numbers(5000)",
+        params={"async_insert": "1", "wait_for_async_insert": "0", "async_insert_busy_timeout_ms": "5000"},
+    )
+    print("CRASH_SEED_READY: sync=5000 async_volatile=5000 (ready for docker kill -s KILL)")
+    return 0
+
+
+def run_crash_verify() -> int:
+    ver = wait_for_ch()
+    sync_survived = int(ch_exec("SELECT count() FROM ms_etl_crash.burst WHERE tag = 'sync_durable'"))
+    async_survived = int(ch_exec("SELECT count() FROM ms_etl_crash.burst WHERE tag = 'async_volatile'"))
+    async_lost = 5000 - async_survived
+    report = {
+        "clickhouse_version": ver,
+        "fault_injected": "docker kill -s KILL ch248",
+        "sync_durable_survived": f"{sync_survived}/5000",
+        "async_volatile_survived": f"{async_survived}/5000",
+        "async_unflushed_loss_measured": async_lost,
+        "bounded_durability_invariant": sync_survived == 5000,
+    }
+    print("CLICKHOUSE_248_SIGKILL_FAULT_INJECTION:", json.dumps(report))
+    assert sync_survived == 5000, f"Sync durable rows lost on SIGKILL: {sync_survived}"
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", choices=("scale", "crash-seed", "crash-verify"), default="scale")
+    args = ap.parse_args()
+    if args.mode == "crash-seed":
+        return run_crash_seed()
+    if args.mode == "crash-verify":
+        return run_crash_verify()
+    return run_scale_50k()
 
 
 if __name__ == "__main__":
