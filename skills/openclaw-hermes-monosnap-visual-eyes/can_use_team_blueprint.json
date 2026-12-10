@@ -1,0 +1,46 @@
+{
+  "schema": "monosnap.can-use.blueprint/v1",
+  "title": "Monosnap BYO-S3 + Zero-Trust MCP Team Pack (1-Click Shareable Blueprint)",
+  "author": "Kirr Simakovs (FractalOps.ai & Monosnap.ai)",
+  "homepage": "https://monosnap.ai/byo-storage/",
+  "compatible_agents": [
+    "OpenClaw",
+    "Hermes Agent",
+    "Rakazo",
+    "Claude Cowork",
+    "Cursor",
+    "Antigravity"
+  ],
+  "storage_policy_iam_least_privilege": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Sid": "MonosnapCapturePrefixPutAndReadOnly",
+        "Effect": "Allow",
+        "Action": [
+          "s3:PutObject",
+          "s3:GetObject"
+        ],
+        "Resource": "arn:aws:s3:::YOUR_TEAM_BUCKET/monosnap-captures/*",
+        "Condition": {
+          "Bool": {
+            "aws:SecureTransport": "true"
+          }
+        }
+      }
+    ]
+  },
+  "mcp_server": {
+    "name": "io.github.kirr-simakovs/monosnap-mcp",
+    "version": "1.0.3",
+    "transport": "stdio",
+    "network_access": "none",
+    "hardlink_guard": "strict_nlink_1_default",
+    "pre_llm_dlp": true
+  },
+  "capture_room_protocol": {
+    "zero_third_party_trackers": true,
+    "presigned_url_ttl_seconds": 3600,
+    "redacted_mcp_export": true
+  }
+}

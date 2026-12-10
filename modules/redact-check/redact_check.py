@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Monosnap redact-check v1.0.2 — Zero-Trust Pre-Commit / CI Secret Scanner (MIT).
-CISO Hardening (v1.0.2):
+"""Monosnap redact-check v1.0.3 — Zero-Trust Pre-Commit / CI Secret Scanner (MIT).
+CISO Hardening (v1.0.3):
 - Full parent-segment openat(O_NOFOLLOW | O_DIRECTORY) root-pinned traversal defense.
-- O_NONBLOCK FIFO/named-pipe/device DoS guard + st_nlink == 1 hardlink rejection (prevents hardlink root-escape).
-- Context-gated charset-aware Shannon entropy (skips UUID/SHA-256/SRI/Base64 data URIs) + context-gated Luhn PAN validator.
+- O_NONBLOCK FIFO/named-pipe/device DoS guard + st_nlink == 1 hardlink rejection by default (opt-in `--allow-hardlinks` for Nix/Bazel/overlayfs CI caches).
+- Context-gated charset-aware Shannon entropy (skips UUID/SHA-256/SRI) + context-gated Luhn PAN validator (optional `--strict-unlabeled-pan` for PCI-DSS audits).
 - Fail-closed 2 MiB size cap, binary null-byte rejection, 0 network sockets.
 Copyright (c) 2026 Kirr Simakovs / FractalOps.ai (https://fractalops.ai) & Monosnap.ai (https://monosnap.ai)."""
 from __future__ import annotations
@@ -37,7 +37,7 @@ SRI_HASH_RE = re.compile(r"^sha(?:256|384|512)-[A-Za-z0-9+/=]{32,128}$")
 CONTEXT_ASSIGN_RE = re.compile(
     r"(?i)(?:api[_-]?key|secret|token|password|passwd|auth|bearer|credential|signing[_-]?key|private[_-]?key)\s*[:=]\s*['\x22]?([A-Za-z0-9+/_=!@#$%^&*.-]{16,160})['\x22]?"
 )
-CARD_CONTEXT_RE = re.compile(r"(?i)\b(?:card|pan|cc|cc_num|credit|debit|visa|mastercard|amex|payment_card|card_number)\b")
+CARD_CONTEXT_RE = re.compile(r"(?i)(?:^|[^a-z0-9])(?:card|pan|cc|credit|debit|visa|mastercard|amex)(?:$|[^a-z0-9])")
 CARD_CANDIDATE_RE = re.compile(r"\b(?:4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14}|3[47][0-9]{13})\b")
 
 
@@ -66,7 +66,7 @@ def luhn_valid(digits: str) -> bool:
 
 def open_pinned_nofollow(root: Path, rel_path: Path, allow_hardlinks: bool = False) -> bytes:
     """Walk EVERY path segment from pinned root via openat(O_NOFOLLOW | O_DIRECTORY) + O_NONBLOCK FIFO guard
-    and st_nlink == 1 hardlink check to block symlink escapes, FIFO DoS hangs, and hardlink smuggling."""
+    and st_nlink == 1 hardlink check (unless explicit allow_hardlinks=True for Nix/CI-cache/overlayfs)."""
     if rel_path.is_absolute():
         raise PermissionError("Absolute paths outside root are rejected")
     parts = [p for p in rel_path.parts if p not in ("", ".")]
@@ -86,7 +86,7 @@ def open_pinned_nofollow(root: Path, rel_path: Path, allow_hardlinks: bool = Fal
             if not stat.S_ISREG(st.st_mode):
                 raise PermissionError("Non-regular file (FIFO/device/dir) rejected")
             if not allow_hardlinks and st.st_nlink != 1:
-                raise PermissionError(f"Hardlinked file rejected (st_nlink={st.st_nlink} != 1)")
+                raise PermissionError(f"Hardlinked file rejected (st_nlink={st.st_nlink} != 1; pass --allow-hardlinks for Nix/CI caches)")
             if st.st_size > MAX_FILE_BYTES:
                 raise ValueError(f"File exceeds fail-closed {MAX_FILE_BYTES} byte limit")
             chunks = []
@@ -109,7 +109,7 @@ def open_pinned_nofollow(root: Path, rel_path: Path, allow_hardlinks: bool = Fal
         os.close(dir_fd)
 
 
-def scan_text(text: str, allowlist: set[str] | None = None) -> list[dict]:
+def scan_text(text: str, allowlist: set[str] | None = None, strict_unlabeled_pan: bool = False) -> list[dict]:
     allow = allowlist or set()
     findings: list[dict] = []
     seen: set[tuple[str, str]] = set()
@@ -137,7 +137,7 @@ def scan_text(text: str, allowlist: set[str] | None = None) -> list[dict]:
                 if key not in seen:
                     seen.add(key)
                     findings.append({"line": line_no, "rule": "context_credential", "entropy": round(shannon_entropy(val), 2), "preview": val[:6] + "..."})
-        if CARD_CONTEXT_RE.search(line):
+        if strict_unlabeled_pan or CARD_CONTEXT_RE.search(line):
             for m in CARD_CANDIDATE_RE.finditer(line):
                 val = m.group(0)
                 if val not in allow and luhn_valid(val) and ("luhn_pan", val) not in seen:
@@ -147,10 +147,12 @@ def scan_text(text: str, allowlist: set[str] | None = None) -> list[dict]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Monosnap redact-check v1.0.2 Zero-Trust Secret Scanner")
+    ap = argparse.ArgumentParser(description="Monosnap redact-check v1.0.3 Zero-Trust Secret Scanner")
     ap.add_argument("paths", nargs="*", help="Files or directories inside --root")
     ap.add_argument("--root", default=".", help="Pinned root directory")
-    ap.add_argument("--self-test", action="store_true", help="Run built-in CISO, symlink, FIFO & hardlink self-test")
+    ap.add_argument("--allow-hardlinks", action="store_true", help="Allow st_nlink > 1 (e.g. Nix store / Bazel / CI cache overlayfs)")
+    ap.add_argument("--strict-unlabeled-pan", action="store_true", help="Flag keyword-free Luhn PAN candidates (PCI-DSS audit mode)")
+    ap.add_argument("--self-test", action="store_true", help="Run built-in CISO, symlink, FIFO, hardlink-flag & PAN self-test")
     args = ap.parse_args(argv)
     if args.self_test:
         import tempfile
@@ -160,21 +162,18 @@ def main(argv: list[str] | None = None) -> int:
             outside.mkdir(exist_ok=True)
             ext_f = outside / "secret.txt"
             ext_f.write_text("AK" + "IAIOSFODNN7EXAMPLE", encoding="utf-8")
-            # Test 1: parent directory symlink escape blocked
             (root / "sublink").symlink_to(outside)
             parent_blocked = False
             try:
                 open_pinned_nofollow(root, Path("sublink/secret.txt"))
             except (OSError, PermissionError):
                 parent_blocked = True
-            # Test 2: leaf symlink blocked
             (root / "leaf.txt").symlink_to(ext_f)
             leaf_blocked = False
             try:
                 open_pinned_nofollow(root, Path("leaf.txt"))
             except (OSError, PermissionError):
                 leaf_blocked = True
-            # Test 3: O_NONBLOCK FIFO/named-pipe DoS blocked without hanging!
             fifo_p = root / "trap.fifo"
             os.mkfifo(fifo_p)
             fifo_blocked = False
@@ -182,14 +181,15 @@ def main(argv: list[str] | None = None) -> int:
                 open_pinned_nofollow(root, Path("trap.fifo"))
             except (OSError, PermissionError):
                 fifo_blocked = True
-            # Test 4: st_nlink > 1 hardlink smuggling blocked!
             os.link(ext_f, root / "hardlink.txt")
-            hardlink_blocked = False
+            hardlink_blocked_default = False
             try:
                 open_pinned_nofollow(root, Path("hardlink.txt"))
             except PermissionError:
-                hardlink_blocked = True
-            # Test 5: Context-gated Luhn (blocks order_id FP, catches card_number TP) + UUID/SHA256 0 FP
+                hardlink_blocked_default = True
+            # Explicit opt-in --allow-hardlinks succeeds for Nix/CI-cache workflows
+            hl_bytes = open_pinned_nofollow(root, Path("hardlink.txt"), allow_hardlinks=True)
+            hardlink_optin_ok = hl_bytes.startswith(b"AK")
             sample = (
                 "req_id = 550e8400-e29b-41d4-a716-446655440000\n"
                 "sha256 = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n"
@@ -198,18 +198,19 @@ def main(argv: list[str] | None = None) -> int:
                 "aws_key = " + "AK" + "IA1234567890ABCDEF\n"
                 "api_secret = \"v9K!mQ2pX7#rT4zL8nW5cB1yD6fH0j\"\n"
             )
-            fnds = scan_text(sample)
+            fnds_default = scan_text(sample, strict_unlabeled_pan=False)
+            fnds_strict = scan_text("raw_col = 4111111111111111\n", strict_unlabeled_pan=True)
             (root / "hardlink.txt").unlink()
             ext_f.unlink()
             outside.rmdir()
-            assert parent_blocked, "Parent dir symlink NOT blocked!"
-            assert leaf_blocked, "Leaf symlink NOT blocked!"
-            assert fifo_blocked, "FIFO DoS NOT blocked!"
-            assert hardlink_blocked, "Hardlink escape NOT blocked!"
-            assert len(fnds) == 3, f"Expected 3 true findings (0 FP on order_tracking_id/UUID/SHA256), got {fnds}"
+            assert parent_blocked and leaf_blocked and fifo_blocked and hardlink_blocked_default and hardlink_optin_ok
+            assert len(fnds_default) == 3, f"Expected 3 default findings, got {fnds_default}"
+            assert len(fnds_strict) == 1, f"Expected 1 strict PAN finding, got {fnds_strict}"
+            assert "socket" not in sys.modules
             print(
-                f"REDACT_CHECK_V102_SELF_TEST_PASS parent_symlink_blocked=1 leaf_symlink_blocked=1 "
-                f"fifo_nonblock_blocked=1 hardlink_nlink_blocked=1 context_luhn_fp=0 findings={len(fnds)}"
+                f"REDACT_CHECK_V103_SELF_TEST_PASS parent_symlink_blocked=1 leaf_symlink_blocked=1 "
+                f"fifo_nonblock_blocked=1 hardlink_default_blocked=1 hardlink_optin_ok=1 "
+                f"default_findings={len(fnds_default)} strict_pan_findings={len(fnds_strict)} sockets=0"
             )
         return 0
     root = Path(args.root).resolve()
@@ -217,8 +218,8 @@ def main(argv: list[str] | None = None) -> int:
     for raw in args.paths:
         p = Path(raw)
         rel = p.resolve().relative_to(root) if p.is_absolute() else p
-        text = open_pinned_nofollow(root, rel).decode("utf-8", errors="replace")
-        for f in scan_text(text):
+        text = open_pinned_nofollow(root, rel, allow_hardlinks=args.allow_hardlinks).decode("utf-8", errors="replace")
+        for f in scan_text(text, strict_unlabeled_pan=args.strict_unlabeled_pan):
             f["file"] = str(rel)
             all_findings.append(f)
     print(json.dumps({"findings": all_findings, "count": len(all_findings)}, indent=2))

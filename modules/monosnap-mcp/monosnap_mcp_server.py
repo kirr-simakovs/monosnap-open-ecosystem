@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Monosnap Local Stdio MCP Server v1.0.2 (MIT) — Read-Only, Zero Sockets, Parent-Symlink + FIFO + Hardlink Guard.
-CISO Hardening (v1.0.2):
+"""Monosnap Local Stdio MCP Server v1.0.3 (MIT) — Read-Only, Zero Sockets, Parent-Symlink + FIFO + Hardlink Guard.
+CISO Hardening (v1.0.3):
 - Walks EVERY path segment from MONOSNAP_CAPTURE_ROOT via openat(O_NOFOLLOW | O_DIRECTORY).
-- Adds O_NONBLOCK FIFO/device guard and st_nlink == 1 hardlink check.
+- O_NONBLOCK FIFO/device guard + st_nlink == 1 hardlink rejection by default (opt-in `--allow-hardlinks` for Nix/overlayfs).
 - Scrubs sensitive inherited environment variables on startup; 32 KiB cap; mandatory pre-LLM DLP; 0 network sockets.
 Copyright (c) 2026 Kirr Simakovs / FractalOps.ai (https://fractalops.ai) & Monosnap.ai (https://monosnap.ai)."""
 from __future__ import annotations
@@ -67,7 +67,7 @@ def redact_before_llm(text: str) -> tuple[str, int]:
     return out, count
 
 
-def read_capture_safe(root: Path, rel_str: str) -> str:
+def read_capture_safe(root: Path, rel_str: str, allow_hardlinks: bool = False) -> str:
     rel = Path(rel_str)
     if rel.is_absolute() or any(p == ".." for p in rel.parts):
         raise PermissionError("Traversal blocked")
@@ -87,8 +87,8 @@ def read_capture_safe(root: Path, rel_str: str) -> str:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 raise PermissionError("Non-regular file (FIFO/device) blocked")
-            if st.st_nlink != 1:
-                raise PermissionError("Hardlinked file blocked (st_nlink != 1)")
+            if not allow_hardlinks and st.st_nlink != 1:
+                raise PermissionError("Hardlinked file blocked (st_nlink != 1; pass --allow-hardlinks to opt in)")
             if st.st_size > MAX_MCP_BYTES:
                 raise ValueError("Exceeds 32 KiB MCP cap")
             raw = os.read(fd, MAX_MCP_BYTES + 1)
@@ -102,7 +102,8 @@ def read_capture_safe(root: Path, rel_str: str) -> str:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Monosnap Read-Only Stdio MCP Server v1.0.2")
+    ap = argparse.ArgumentParser(description="Monosnap Read-Only Stdio MCP Server v1.0.3")
+    ap.add_argument("--allow-hardlinks", action="store_true", help="Opt-in to allow st_nlink > 1 (Nix/CI overlayfs)")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if args.self_test:
@@ -138,17 +139,18 @@ def main() -> int:
                 read_capture_safe(root, "hard.txt")
             except PermissionError:
                 hardlink_blocked = True
+            hl_optin = read_capture_safe(root, "hard.txt", allow_hardlinks=True) == "secret"
             txt = read_capture_safe(root, "ok.md")
             clean, red = redact_before_llm(txt)
             (root / "hard.txt").unlink()
             ext.unlink()
             outside.rmdir()
-            assert parent_blocked and fifo_blocked and hardlink_blocked
+            assert parent_blocked and fifo_blocked and hardlink_blocked and hl_optin
             assert red == 2 and "550e8400-e29b-41d4-a716-446655440000" in clean
             assert "socket" not in sys.modules
             print(
-                f"MONOSNAP_MCP_V102_SELF_TEST_PASS parent_symlink_blocked=1 fifo_blocked=1 "
-                f"hardlink_blocked=1 env_scrubbed={scrubbed} redactions={red} uuid_preserved=1 sockets=0"
+                f"MONOSNAP_MCP_V103_SELF_TEST_PASS parent_symlink_blocked=1 fifo_blocked=1 "
+                f"hardlink_default_blocked=1 hardlink_optin_ok=1 env_scrubbed={scrubbed} redactions={red} sockets=0"
             )
         return 0
     scrub_environment()
@@ -163,13 +165,13 @@ def main() -> int:
         if method == "tools/call":
             path_arg = ((req.get("params") or {}).get("arguments") or {}).get("path", "")
             try:
-                body = read_capture_safe(root, path_arg)
+                body = read_capture_safe(root, path_arg, allow_hardlinks=args.allow_hardlinks)
                 clean, red = redact_before_llm(body)
                 resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": clean}], "redactions": red}}
             except Exception as e:
                 resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32001, "message": str(e)}}
         else:
-            resp = {"jsonrpc": "2.0", "id": rid, "result": {"server": "monosnap-mcp", "version": "1.0.2", "readonly": True}}
+            resp = {"jsonrpc": "2.0", "id": rid, "result": {"server": "monosnap-mcp", "version": "1.0.3", "readonly": True}}
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
     return 0
