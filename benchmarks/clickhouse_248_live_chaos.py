@@ -119,9 +119,7 @@ def run_scale_50k() -> int:
         ch_exec(
             "INSERT INTO ms_etl_ci.src_50k FORMAT JSONEachRow",
             params={"async_insert": "1", "wait_for_async_insert": "0", "async_insert_busy_timeout_ms": "200"},
-            data=("
-".join(async_rows[st : st + 500]) + "
-").encode("utf-8"),
+            data=("\n".join(async_rows[st : st + 500]) + "\n").encode("utf-8"),
         )
     tie_rows = [
         json.dumps({
@@ -136,9 +134,7 @@ def run_scale_50k() -> int:
     ch_exec(
         "INSERT INTO ms_etl_ci.src_50k FORMAT JSONEachRow",
         params={"async_insert": "1", "wait_for_async_insert": "0", "async_insert_busy_timeout_ms": "200"},
-        data=("
-".join(tie_rows) + "
-").encode("utf-8"),
+        data=("\n".join(tie_rows) + "\n").encode("utf-8"),
     )
     gap_rows = [
         json.dumps({
@@ -153,9 +149,7 @@ def run_scale_50k() -> int:
     ch_exec(
         "INSERT INTO ms_etl_ci.src_50k FORMAT JSONEachRow",
         params={"async_insert": "1", "wait_for_async_insert": "0", "async_insert_busy_timeout_ms": "200"},
-        data=("
-".join(gap_rows) + "
-").encode("utf-8"),
+        data=("\n".join(gap_rows) + "\n").encode("utf-8"),
     )
 
     # Poll until async_insert busy timeout flushes all 50,000 rows
@@ -214,8 +208,8 @@ def run_scale_50k() -> int:
     ch_exec("OPTIMIZE TABLE ms_etl_ci.dst_50k FINAL")
 
     # Triple cryptographic parity: COUNT + groupBitXor(sipHash64) + sum(sipHash64) mod 2^64!
-    src_stats = ch_exec("SELECT count(), groupBitXor(sipHash64(event_id, event_type, version)), sum(sipHash64(event_id, event_type, version)) FROM ms_etl_ci.src_50k FINAL").split("	")
-    dst_stats = ch_exec("SELECT count(), groupBitXor(sipHash64(event_id, event_type, version)), sum(sipHash64(event_id, event_type, version)) FROM ms_etl_ci.dst_50k FINAL").split("	")
+    src_stats = ch_exec("SELECT count(), groupBitXor(sipHash64(event_id, event_type, version)), sum(sipHash64(event_id, event_type, version)) FROM ms_etl_ci.src_50k FINAL").split("\t")
+    dst_stats = ch_exec("SELECT count(), groupBitXor(sipHash64(event_id, event_type, version)), sum(sipHash64(event_id, event_type, version)) FROM ms_etl_ci.dst_50k FINAL").split("\t")
     dual_parity_ok = (src_stats == dst_stats) and (int(dst_stats[0]) == 50000)
 
     report = {
@@ -241,9 +235,7 @@ def run_crash_seed() -> int:
     # 5,000 synchronous durable baseline rows
     ch_exec("INSERT INTO ms_etl_crash.burst SELECT number, 'sync_durable' FROM numbers(5000)")
     # 2,000 REAL JSONEachRow async_insert=1,wait_for_async_insert=0 rows held in RAM buffer (10s timeout) right before SIGKILL!
-    volatile_payload = ("
-".join(json.dumps({"id": 5000 + i, "tag": "async_volatile"}) for i in range(2000)) + "
-").encode("utf-8")
+    volatile_payload = ("\n".join(json.dumps({"id": 5000 + i, "tag": "async_volatile"}) for i in range(2000)) + "\n").encode("utf-8")
     ch_exec(
         "INSERT INTO ms_etl_crash.burst FORMAT JSONEachRow",
         params={"async_insert": "1", "wait_for_async_insert": "0", "async_insert_busy_timeout_ms": "10000", "async_insert_max_data_size": "10485760"},
