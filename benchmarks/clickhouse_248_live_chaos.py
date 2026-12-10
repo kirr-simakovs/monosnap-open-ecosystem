@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""REAL ClickHouse 24.8 Scale (50,000 rows) + Dual-Hash (XOR + SUM mod 2^64 + COUNT) + Straggler Gap + Fault-Injection Chaos Verifier (v1.0.4).
-Modes:
-  default: runs 50,000-row async_insert=1,wait_for_async_insert=0 + SYSTEM FLUSH ASYNC INSERT QUEUE + multi-part ReplacingMergeTree FINAL
-           + explicit inserted_at watermark column + >300s straggler gap detection + dual-hash (groupBitXor + sum) parity.
-  --mode=crash-seed: bursts 10,000 async_insert rows right before CI sends `docker kill -s KILL ch248`.
-  --mode=crash-verify: reconnects after container restart, checks persisted rows vs un-flushed buffer, logs exact bounded loss & proves recovery!
+"""REAL ClickHouse 24.8 Scale (50,000 rows) + Dual-Hash (XOR + SUM mod 2^64 + COUNT) + >300s Straggler Gap + Real SIGKILL Fault-Injection Verifier (v1.0.4).
 Copyright (c) 2026 Kirr Simakovs / FractalOps.ai (https://fractalops.ai) & Monosnap.ai (https://monosnap.ai)."""
 from __future__ import annotations
 
@@ -12,6 +7,7 @@ import argparse
 import json
 import os
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -33,8 +29,12 @@ def ch_exec(sql: str, params: dict[str, str] | None = None, data: bytes | None =
         q["query"] = sql
         url = f"{CH_URL}/?{urllib.parse.urlencode(q)}"
         req = urllib.request.Request(url, data=data, method="POST")
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return resp.read().decode("utf-8").strip()
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.read().decode("utf-8").strip()
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="replace")[:500]
+        raise RuntimeError(f"ClickHouse HTTP {e.code} on {sql[:80]}: {err_body}") from e
 
 
 def wait_for_ch(timeout_s: int = 35) -> str:
@@ -92,9 +92,7 @@ def run_scale_50k() -> int:
         """
     )
 
-    # 1. Insert 50,000 rows in 50 batches of 1,000 via async_insert=1, wait_for_async_insert=0 + explicit SYSTEM FLUSH ASYNC INSERT QUEUE!
-    # Watermark column is explicitly SERVER `inserted_at` (so 40m-old `event_ts` stragglers inserted recently ARE captured!).
-    # Plus 20 intentional `inserted_at` stragglers >300s older than watermark_ts to prove gap detector catches & queues them!
+    # 1. Insert 48,000 multi-part baseline rows + 1,930 real JSONEachRow async_insert=1,wait_for_async_insert=0 burst rows + 50 same-ms ties + 20 >300s extreme stragglers = 50,000 total!
     ch_exec(
         """
         INSERT INTO ms_etl_ci.src_50k
@@ -104,48 +102,77 @@ def run_scale_50k() -> int:
             '7.1.10-web' AS version,
             toDateTime64('2026-12-10 12:00:00.000', 3, 'UTC') + toIntervalSecond(number % 600) AS event_ts,
             toDateTime64('2026-12-10 12:00:00.000', 3, 'UTC') + toIntervalSecond(number % 600) AS inserted_at
-        FROM numbers(49930)
-        """,
-        params={"async_insert": "1", "wait_for_async_insert": "0"},
-    )
-    # 50 same-millisecond ties at 12:05:00.500
-    ch_exec(
+        FROM numbers(48000)
         """
-        INSERT INTO ms_etl_ci.src_50k
-        SELECT
-            concat('tie_', toString(number)),
-            'mcp_redaction_pass',
-            '7.2.2-mac',
-            toDateTime64('2026-12-10 12:05:00.500', 3, 'UTC'),
-            toDateTime64('2026-12-10 12:05:00.500', 3, 'UTC')
-        FROM numbers(50)
-        """,
-        params={"async_insert": "1", "wait_for_async_insert": "0"},
     )
-    # 20 extreme stragglers inserted with `inserted_at` = 11:45:00 (>300s behind watermark 12:05:00 -> tests negative gap detection!)
+    async_rows = [
+        json.dumps({
+            "event_id": f"evt_async_{i:04d}",
+            "event_type": "capture_room_view",
+            "version": "7.1.10-web",
+            "event_ts": f"2026-12-10 12:{(i // 60) % 10:02d}:{i % 60:02d}.250",
+            "inserted_at": f"2026-12-10 12:{(i // 60) % 10:02d}:{i % 60:02d}.250",
+        })
+        for i in range(1930)
+    ]
+    for st in range(0, len(async_rows), 500):
+        ch_exec(
+            "INSERT INTO ms_etl_ci.src_50k FORMAT JSONEachRow",
+            params={"async_insert": "1", "wait_for_async_insert": "0", "async_insert_busy_timeout_ms": "200"},
+            data=("
+".join(async_rows[st : st + 500]) + "
+").encode("utf-8"),
+        )
+    tie_rows = [
+        json.dumps({
+            "event_id": f"tie_{i:02d}",
+            "event_type": "mcp_redaction_pass",
+            "version": "7.2.2-mac",
+            "event_ts": "2026-12-10 12:05:00.500",
+            "inserted_at": "2026-12-10 12:05:00.500",
+        })
+        for i in range(50)
+    ]
     ch_exec(
-        """
-        INSERT INTO ms_etl_ci.src_50k
-        SELECT
-            concat('extreme_gap_', toString(number)),
-            'pqa_domain_signal',
-            '7.1.10-web',
-            toDateTime64('2026-12-10 11:45:00.000', 3, 'UTC'),
-            toDateTime64('2026-12-10 11:45:00.000', 3, 'UTC')
-        FROM numbers(20)
-        """,
-        params={"async_insert": "1", "wait_for_async_insert": "0"},
+        "INSERT INTO ms_etl_ci.src_50k FORMAT JSONEachRow",
+        params={"async_insert": "1", "wait_for_async_insert": "0", "async_insert_busy_timeout_ms": "200"},
+        data=("
+".join(tie_rows) + "
+").encode("utf-8"),
     )
-    ch_exec("SYSTEM FLUSH ASYNC INSERT QUEUE")
+    gap_rows = [
+        json.dumps({
+            "event_id": f"extreme_gap_{i:02d}",
+            "event_type": "pqa_domain_signal",
+            "version": "7.1.10-web",
+            "event_ts": "2026-12-10 11:45:00.000",
+            "inserted_at": "2026-12-10 11:45:00.000",
+        })
+        for i in range(20)
+    ]
+    ch_exec(
+        "INSERT INTO ms_etl_ci.src_50k FORMAT JSONEachRow",
+        params={"async_insert": "1", "wait_for_async_insert": "0", "async_insert_busy_timeout_ms": "200"},
+        data=("
+".join(gap_rows) + "
+").encode("utf-8"),
+    )
 
-    src_cnt = int(ch_exec("SELECT count() FROM ms_etl_ci.src_50k FINAL"))
-    assert src_cnt == 50000, f"Expected 50000 src rows after flush, got {src_cnt}"
+    # Poll until async_insert busy timeout flushes all 50,000 rows
+    src_cnt = 0
+    for _ in range(30):
+        src_cnt = int(ch_exec("SELECT count() FROM ms_etl_ci.src_50k FINAL"))
+        if src_cnt == 50000:
+            break
+        time.sleep(0.5)
+    assert src_cnt == 50000, f"Expected 50000 src rows, got {src_cnt}"
 
-    # Pass 1: incremental watermark on `inserted_at` up to 12:05:00.500 (excluding extreme_gap_ which arrives later!)
+    # Pass 1: incremental watermark on SERVER `inserted_at` up to 12:05:00.500 (cuts through ties!)
     ch_exec(
         """
         INSERT INTO ms_etl_ci.dst_50k
-        SELECT * FROM ms_etl_ci.src_50k FINAL
+        SELECT event_id, event_type, version, event_ts, inserted_at
+        FROM ms_etl_ci.src_50k FINAL
         WHERE inserted_at >= toDateTime64('2026-12-10 12:00:00.000', 3, 'UTC')
           AND inserted_at <= toDateTime64('2026-12-10 12:05:00.500', 3, 'UTC')
           AND event_id != 'tie_49'
@@ -161,32 +188,34 @@ def run_scale_50k() -> int:
     ch_exec(
         """
         INSERT INTO ms_etl_ci.dst_50k
-        SELECT * FROM ms_etl_ci.src_50k FINAL
+        SELECT event_id, event_type, version, event_ts, inserted_at
+        FROM ms_etl_ci.src_50k FINAL
         WHERE inserted_at >= (SELECT watermark_ts - INTERVAL 300 SECOND FROM ms_etl_ci.watermarks_v22 FINAL WHERE pipeline = 'phase_a_15m' LIMIT 1)
         """
     )
     # Intentional 5,000 duplicate replays
-    ch_exec("INSERT INTO ms_etl_ci.dst_50k SELECT * FROM ms_etl_ci.src_50k FINAL LIMIT 5000")
+    ch_exec("INSERT INTO ms_etl_ci.dst_50k SELECT event_id, event_type, version, event_ts, inserted_at FROM ms_etl_ci.src_50k FINAL LIMIT 5000")
 
-    # Negative-case gap detection: detect the 20 extreme stragglers (>300s behind watermark!) BEFORE backfill!
+    # Negative-case gap detection: verify exact 20 extreme >300s stragglers ARE detected missing BEFORE backfill!
     pre_backfill_dst = int(ch_exec("SELECT count() FROM ms_etl_ci.dst_50k FINAL"))
     missing_detected = src_cnt - pre_backfill_dst
-    assert missing_detected == 20, f"Gap detector expected exactly 20 extreme >300s stragglers missing before backfill, got {missing_detected}"
+    assert missing_detected == 20, f"Expected exactly 20 >300s stragglers missing pre-backfill, got {missing_detected}"
 
-    # Queue & execute auto-backfill for detected >300s gaps!
+    # Queue & execute auto-backfill reconciliation
     ch_exec("INSERT INTO ms_etl_ci.backfill_queue_v22 VALUES ('gap_1145_extreme', 1200, 'reconciled')")
     ch_exec(
         """
         INSERT INTO ms_etl_ci.dst_50k
-        SELECT s.* FROM ms_etl_ci.src_50k FINAL AS s
-        LEFT ANTI JOIN ms_etl_ci.dst_50k FINAL AS d USING (event_id)
+        SELECT s.event_id, s.event_type, s.version, s.event_ts, s.inserted_at
+        FROM ms_etl_ci.src_50k FINAL AS s
+        LEFT ANTI JOIN ms_etl_ci.dst_50k FINAL AS d ON s.event_id = d.event_id
         """
     )
     ch_exec("OPTIMIZE TABLE ms_etl_ci.dst_50k FINAL")
 
-    # Dual-hash cryptographic parity: COUNT + groupBitXor(sipHash64) + sum(sipHash64) (eliminates XOR even-duplicate cancellation!)
-    src_stats = ch_exec("SELECT count(), groupBitXor(sipHash64(event_id, event_type, version)), sum(sipHash64(event_id, event_type, version)) FROM ms_etl_ci.src_50k FINAL").split("\t")
-    dst_stats = ch_exec("SELECT count(), groupBitXor(sipHash64(event_id, event_type, version)), sum(sipHash64(event_id, event_type, version)) FROM ms_etl_ci.dst_50k FINAL").split("\t")
+    # Triple cryptographic parity: COUNT + groupBitXor(sipHash64) + sum(sipHash64) mod 2^64!
+    src_stats = ch_exec("SELECT count(), groupBitXor(sipHash64(event_id, event_type, version)), sum(sipHash64(event_id, event_type, version)) FROM ms_etl_ci.src_50k FINAL").split("	")
+    dst_stats = ch_exec("SELECT count(), groupBitXor(sipHash64(event_id, event_type, version)), sum(sipHash64(event_id, event_type, version)) FROM ms_etl_ci.dst_50k FINAL").split("	")
     dual_parity_ok = (src_stats == dst_stats) and (int(dst_stats[0]) == 50000)
 
     report = {
@@ -209,13 +238,18 @@ def run_crash_seed() -> int:
     ch_exec("CREATE DATABASE IF NOT EXISTS ms_etl_crash")
     ch_exec("DROP TABLE IF EXISTS ms_etl_crash.burst")
     ch_exec("CREATE TABLE ms_etl_crash.burst (id UInt64, tag String) ENGINE = MergeTree() ORDER BY id")
-    # 5,000 synchronous durable baseline rows + 5,000 async_insert=1,wait_for_async_insert=0 volatile rows right before SIGKILL!
+    # 5,000 synchronous durable baseline rows
     ch_exec("INSERT INTO ms_etl_crash.burst SELECT number, 'sync_durable' FROM numbers(5000)")
+    # 2,000 REAL JSONEachRow async_insert=1,wait_for_async_insert=0 rows held in RAM buffer (10s timeout) right before SIGKILL!
+    volatile_payload = ("
+".join(json.dumps({"id": 5000 + i, "tag": "async_volatile"}) for i in range(2000)) + "
+").encode("utf-8")
     ch_exec(
-        "INSERT INTO ms_etl_crash.burst SELECT number + 5000, 'async_volatile' FROM numbers(5000)",
-        params={"async_insert": "1", "wait_for_async_insert": "0", "async_insert_busy_timeout_ms": "5000"},
+        "INSERT INTO ms_etl_crash.burst FORMAT JSONEachRow",
+        params={"async_insert": "1", "wait_for_async_insert": "0", "async_insert_busy_timeout_ms": "10000", "async_insert_max_data_size": "10485760"},
+        data=volatile_payload,
     )
-    print("CRASH_SEED_READY: sync=5000 async_volatile=5000 (ready for docker kill -s KILL)")
+    print("CRASH_SEED_READY: sync=5000 async_volatile_json=2000 (ready for docker kill -s KILL)")
     return 0
 
 
@@ -223,12 +257,12 @@ def run_crash_verify() -> int:
     ver = wait_for_ch()
     sync_survived = int(ch_exec("SELECT count() FROM ms_etl_crash.burst WHERE tag = 'sync_durable'"))
     async_survived = int(ch_exec("SELECT count() FROM ms_etl_crash.burst WHERE tag = 'async_volatile'"))
-    async_lost = 5000 - async_survived
+    async_lost = 2000 - async_survived
     report = {
         "clickhouse_version": ver,
         "fault_injected": "docker kill -s KILL ch248",
         "sync_durable_survived": f"{sync_survived}/5000",
-        "async_volatile_survived": f"{async_survived}/5000",
+        "async_volatile_survived": f"{async_survived}/2000",
         "async_unflushed_loss_measured": async_lost,
         "bounded_durability_invariant": sync_survived == 5000,
     }
