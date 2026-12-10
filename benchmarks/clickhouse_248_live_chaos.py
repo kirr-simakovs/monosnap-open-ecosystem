@@ -200,9 +200,9 @@ def run_scale_50k() -> int:
     ch_exec(
         """
         INSERT INTO ms_etl_ci.dst_50k
-        SELECT s.event_id, s.event_type, s.version, s.event_ts, s.inserted_at
-        FROM ms_etl_ci.src_50k FINAL AS s
-        LEFT ANTI JOIN ms_etl_ci.dst_50k FINAL AS d ON s.event_id = d.event_id
+        SELECT event_id, event_type, version, event_ts, inserted_at
+        FROM ms_etl_ci.src_50k FINAL
+        WHERE event_id NOT IN (SELECT event_id FROM ms_etl_ci.dst_50k FINAL)
         """
     )
     ch_exec("OPTIMIZE TABLE ms_etl_ci.dst_50k FINAL")
