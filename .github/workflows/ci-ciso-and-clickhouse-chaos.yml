@@ -42,6 +42,9 @@ jobs:
           python3 benchmarks/external_holdout_creddata_trufflehog.py
           python3 benchmarks/independent_holdout_v104.py
 
+      - name: Run v1.0.5 Strict MCP additionalProperties=false & Adapter Zero-Socket/Subprocess/DNS Isolation
+        run: python3 benchmarks/v105_adversarial_mcp_and_isolation.py
+
       - name: Boot REAL ClickHouse 24.8-alpine container (with persistent volume for SIGKILL test)
         run: |
           mkdir -p /tmp/ch248_data

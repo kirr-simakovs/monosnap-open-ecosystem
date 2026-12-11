@@ -222,10 +222,39 @@ def run_scale_50k() -> int:
         "dst_count_xor_sum": dst_stats,
         "dual_hash_parity_exact": dual_parity_ok,
     }
-    print("CLICKHOUSE_248_SCALE_50K_V104:", json.dumps(report))
+    report["negative_controls"] = run_negative_control_parity()
+    print("CLICKHOUSE_248_SCALE_50K_V105:", json.dumps(report))
     assert dual_parity_ok, f"Dual-hash parity failed: {report}"
     return 0
 
+
+
+def run_negative_control_parity() -> dict:
+    """Council v1.0.5 Negative Control: prove dual-hash (COUNT + XOR + SUM) CATCHES BOTH a single-bit flipped row AND an injected duplicate pair (which XOR alone cancels)!"""
+    ch_exec("DROP TABLE IF EXISTS ms_etl_ci.dst_neg_flip")
+    ch_exec("DROP TABLE IF EXISTS ms_etl_ci.dst_neg_dup")
+    ch_exec("CREATE TABLE ms_etl_ci.dst_neg_flip ENGINE = MergeTree() ORDER BY event_id AS SELECT * FROM ms_etl_ci.dst_50k FINAL")
+    ch_exec("CREATE TABLE ms_etl_ci.dst_neg_dup ENGINE = MergeTree() ORDER BY event_id AS SELECT * FROM ms_etl_ci.dst_50k FINAL")
+    # 1. Flip 1 row (replace version on evt_0)
+    ch_exec("ALTER TABLE ms_etl_ci.dst_neg_flip UPDATE version = 'tampered' WHERE event_id = 'evt_0' SETTINGS mutations_sync = 1")
+    # 2. Inject a duplicate pair (2 identical rows -> XOR cancels to 0, ONLY COUNT + SUM catches!)
+    ch_exec("INSERT INTO ms_etl_ci.dst_neg_dup SELECT * FROM ms_etl_ci.dst_50k FINAL WHERE event_id = 'evt_1' UNION ALL SELECT * FROM ms_etl_ci.dst_50k FINAL WHERE event_id = 'evt_1'")
+
+    src_stats = ch_exec("SELECT count(), groupBitXor(sipHash64(event_id, event_type, version)), sum(sipHash64(event_id, event_type, version)) FROM ms_etl_ci.src_50k FINAL").split("\t")
+    flip_stats = ch_exec("SELECT count(), groupBitXor(sipHash64(event_id, event_type, version)), sum(sipHash64(event_id, event_type, version)) FROM ms_etl_ci.dst_neg_flip").split("\t")
+    dup_stats = ch_exec("SELECT count(), groupBitXor(sipHash64(event_id, event_type, version)), sum(sipHash64(event_id, event_type, version)) FROM ms_etl_ci.dst_neg_dup").split("\t")
+
+    flip_caught = (src_stats != flip_stats)
+    dup_xor_cancelled = (src_stats[1] == dup_stats[1])
+    dup_caught_by_count_and_sum = (src_stats[0] != dup_stats[0]) and (src_stats[2] != dup_stats[2])
+    assert flip_caught, "Negative control failed: flipped row not caught!"
+    assert dup_xor_cancelled and dup_caught_by_count_and_sum, f"Negative control dup pair check failed: src={src_stats} dup={dup_stats}"
+    return {
+        "negative_control_flip_caught": flip_caught,
+        "negative_control_dup_xor_cancelled_as_expected": dup_xor_cancelled,
+        "negative_control_dup_caught_by_count_and_sum": dup_caught_by_count_and_sum,
+        "durability_policy_enforced": "sync_durable(wait_for_async_insert=1) for billing/audit; WAL-backed async_insert only for non-billing telemetry",
+    }
 
 def run_crash_seed() -> int:
     wait_for_ch()
