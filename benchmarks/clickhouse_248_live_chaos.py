@@ -257,10 +257,10 @@ def run_negative_control_parity() -> dict:
     assert flip_caught, "Keyed MuHash failed to catch flipped row!"
     assert dup_caught_by_keyed_sum, f"Keyed MuHash failed to catch duplicate pair! src={src_stats} dup={dup_stats}"
 
-    # Verify billing fsync_after_insert=1 explicitly works on ClickHouse 24.8
+    # Verify billing fsync_after_insert=1 as a MergeTree table-level setting in ClickHouse 24.8
     ch_exec("DROP TABLE IF EXISTS ms_etl_ci.billing_fsync_proof")
-    ch_exec("CREATE TABLE ms_etl_ci.billing_fsync_proof (id UInt64, amt_cents UInt64) ENGINE = MergeTree() ORDER BY id")
-    ch_exec("INSERT INTO ms_etl_ci.billing_fsync_proof SETTINGS fsync_after_insert=1, wait_for_async_insert=1 SELECT number, 1500 FROM numbers(500)")
+    ch_exec("CREATE TABLE ms_etl_ci.billing_fsync_proof (id UInt64, amt_cents UInt64) ENGINE = MergeTree() ORDER BY id SETTINGS fsync_after_insert = 1")
+    ch_exec("INSERT INTO ms_etl_ci.billing_fsync_proof SETTINGS wait_for_async_insert=1 SELECT number, 1500 FROM numbers(500)")
     fsync_cnt = int(ch_exec("SELECT count() FROM ms_etl_ci.billing_fsync_proof"))
     assert fsync_cnt == 500, f"fsync_after_insert proof failed: {fsync_cnt}"
 
