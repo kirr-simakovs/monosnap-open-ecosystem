@@ -86,3 +86,23 @@ jobs:
       - name: Stop ClickHouse container
         if: always()
         run: docker rm -f ch248 || true
+
+      - name: Run MCP v1.0.6 Adversarial Parser & Zero-Env-Read Suite
+        run: python3 benchmarks/v106_adversarial_mcp_and_parser.py
+
+      - name: OS-Level Adapter Isolation (docker --network none + strace)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq strace >/dev/null
+          docker run --rm --network none -v "$PWD:/work:ro" -w /work python:3.12-slim python3 benchmarks/run_adapters_os_isolated.py
+          strace -f -e trace=connect,socket,execve -o /tmp/adapter_strace.log python3 benchmarks/run_adapters_os_isolated.py
+          python3 -c '
+          import re, pathlib, json
+          log = pathlib.Path("/tmp/adapter_strace.log").read_text(errors="replace")
+          inet = re.findall(r"socket\(AF_INET6?,", log)
+          conns = re.findall(r"connect\([^\n]*sin6?_addr", log)
+          execs = [ln for ln in log.splitlines() if "execve(" in ln and "run_adapters_os_isolated.py" not in ln]
+          assert len(inet) == 0, f"AF_INET socket detected: {inet}"
+          assert len(conns) == 0, f"TCP/UDP connect detected: {conns}"
+          assert len(execs) == 0, f"Unexpected child execve detected: {execs}"
+          print("STRACE_OS_ISOLATION_VERIFIED:", json.dumps({"af_inet_sockets": 0, "inet_connects": 0, "child_execve": 0, "docker_network_none": True}))
+          '

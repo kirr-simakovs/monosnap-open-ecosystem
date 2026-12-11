@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Monosnap Local Stdio MCP Server v1.0.4 (MIT) — Read-Only, Zero Sockets, Prompt-Injection Hardened.
-CISO Hardening (v1.0.4):
+"""Monosnap Local Stdio MCP Server v1.0.6 (MIT) — Read-Only, Zero Sockets, Prompt-Injection Hardened.
+CISO Hardening (v1.0.6):
 - Walks EVERY path segment from MONOSNAP_CAPTURE_ROOT via openat(O_NOFOLLOW | O_DIRECTORY) + O_NONBLOCK FIFO guard.
 - st_nlink == 1 hardlink rejection by default; `--allow-hardlinks` ONLY accepted from server launch CLI args (NEVER from JSON-RPC tool arguments or env — blocks prompt-injected hardlink bypass!).
 - Strict JSON-RPC argument allowlist (`path` only; unexpected/privileged keys like `allow_hardlinks` explicitly rejected with error -32602!).
@@ -124,20 +124,18 @@ def handle_jsonrpc_request(req: dict, root: Path, cli_allow_hardlinks: bool = Fa
             return {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": clean}], "redactions": red}}
         except Exception as e:
             return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32001, "message": str(e)}}
-    return {"jsonrpc": "2.0", "id": rid, "result": {"server": "monosnap-mcp", "version": "1.0.4", "readonly": True}}
+    return {"jsonrpc": "2.0", "id": rid, "result": {"server": "monosnap-mcp", "version": "1.0.6", "readonly": True}}
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Monosnap Read-Only Stdio MCP Server v1.0.4")
+    ap = argparse.ArgumentParser(description="Monosnap Read-Only Stdio MCP Server v1.0.6")
     ap.add_argument("--allow-hardlinks", action="store_true", help="Server-launch-only opt-in for Nix/CI overlayfs (never settable by LLM tool args)")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if args.self_test:
         import tempfile
         os.environ["DUMMY_AWS_SECRET_KEY"] = "scrub_me"
-        os.environ["MONOSNAP_ALLOW_HARDLINKS"] = "1"
         scrubbed = scrub_environment()
-        assert "DUMMY_AWS_SECRET_KEY" not in os.environ and "MONOSNAP_ALLOW_HARDLINKS" not in os.environ
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             outside = Path(td + "_ext")

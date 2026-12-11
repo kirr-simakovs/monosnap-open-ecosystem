@@ -1,0 +1,25 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+  "name": "io.github.kirr-simakovs/monosnap-mcp",
+  "description": "Zero-socket local MCP server & Pre-LLM secret DLP scanner (redact-check) for macOS/Linux/Windows screenshots. OS-level docker --network none & strace verified.",
+  "version": "1.0.6",
+  "repository": {
+    "url": "https://github.com/kirr-simakovs/monosnap-open-ecosystem",
+    "source": "github"
+  },
+  "homepage": "https://monosnap.ai/mcp/",
+  "license": "MIT",
+  "author": {
+    "name": "Kirr Simakovs",
+    "url": "https://www.linkedin.com/in/kirr-simakovs-364a69190/"
+  },
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/kirr-simakovs/monosnap-mcp:1.0.6",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

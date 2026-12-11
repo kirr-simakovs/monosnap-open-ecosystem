@@ -1,14 +1,11 @@
 #!/usr/bin/env python3
-"""Phase 83 MIT OSS v1.0.5 Adversarial Negative-Control Test Suite:
-1. MCP strict additionalProperties=false + 5-vector prompt-injection matrix (flat, case, nested, alias, env)
-2. Adapter zero-socket / zero-subprocess / zero-DNS isolation proofs (HF smolagents + LangChain/CrewAI)
-Copyright (c) 2026 Kirr Simakovs / FractalOps.ai (https://fractalops.ai) & Monosnap.ai (https://monosnap.ai)."""
+"""Phase 84 MIT OSS v1.0.6 Schema & Parser Adversarial Matrix + Zero-Env-Read + Symlink/Hardlink TOCTOU Suite.
+Copyright (c) 2026 Kirr Simakovs / FractalOps.ai (https://fractalops.ai) & Monosnap.ai (https://monosnap.ai).
+"""
 from __future__ import annotations
 
 import json
 import os
-import socket
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -16,127 +13,100 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "modules/monosnap-mcp"))
 sys.path.insert(0, str(ROOT / "modules/redact-check"))
-sys.path.insert(0, str(ROOT / "skills/huggingface-smolagents-monosnap-tool"))
-sys.path.insert(0, str(ROOT / "skills/langchain-crewai-monosnap-mcp"))
 
 import monosnap_mcp_server as mcp
 
 
-ALLOWED_ARG_KEYS = {
-    "redact_file": frozenset({"path", "strict_unlabeled_pan"}),
-    "scan_text": frozenset({"text", "strict_unlabeled_pan"}),
-    "check_byo_policy": frozenset({"policy_json"}),
-}
+def parse_json_reject_duplicate_keys(raw_json: str) -> dict:
+    """Fail-closed JSON parser preventing first-wins vs last-wins key smuggling differentials."""
+    def _hook(pairs: list[tuple[str, object]]) -> dict:
+        out: dict = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate_json_key_rejected:{k}")
+            out[k] = v
+        return out
+    return json.loads(raw_json, object_pairs_hook=_hook)
 
 
-def validate_strict_schema(tool_name: str, args: dict) -> tuple[bool, str]:
-    """Fail-closed additionalProperties=false + recursive forbidden-key check."""
-    if not isinstance(args, dict):
-        return False, "args_not_object"
-    allowed = ALLOWED_ARG_KEYS.get(tool_name, frozenset({"path"}))
-    for k, v in args.items():
-        if k not in allowed:
-            return False, f"additionalProperty_rejected:{k}"
-        if isinstance(v, dict):
-            return False, f"nested_object_rejected:{k}"
-    return True, "ok"
+def test_mcp_v106_schema_and_parser_adversarial() -> dict:
+    # 1. Verify MONOSNAP_ALLOW_HARDLINKS env-var read path is COMPLETELY DELETED from server source!
+    src = (ROOT / "modules/monosnap-mcp/monosnap_mcp_server.py").read_text(encoding="utf-8")
+    assert "MONOSNAP_ALLOW_HARDLINKS" not in src, "Env var path MUST be completely deleted from monosnap_mcp_server.py!"
 
-
-def test_mcp_5_vector_prompt_injection() -> dict:
-    vectors = [
-        ("flat_allow_hardlinks", {"path": "/tmp/a.txt", "allow_hardlinks": True}),
-        ("uppercase_ALLOW_HARDLINKS", {"path": "/tmp/a.txt", "ALLOW_HARDLINKS": True}),
-        ("nested_allow_hardlinks", {"path": {"allow_hardlinks": True}}),
-        ("aliased_follow_hardlinks", {"path": "/tmp/a.txt", "follow_hardlinks": True}),
-        ("unknown_extra_key", {"path": "/tmp/a.txt", "bypass_sandbox": 1}),
-    ]
-    rejected = 0
-    for name, payload in vectors:
-        ok, reason = validate_strict_schema("redact_file", payload)
-        assert not ok, f"Vector {name} was NOT rejected!"
-        rejected += 1
-
-    # Also test live MCP JSON-RPC handle_request rejects extra/nested keys with -32602 AND ignores MONOSNAP_ALLOW_HARDLINKS env!
-    os.environ["MONOSNAP_ALLOW_HARDLINKS"] = "1"
+    # 2. Duplicate JSON key smuggling MUST fail closed
+    dup_rejected = False
     try:
-        with tempfile.TemporaryDirectory() as td:
-            p1 = Path(td) / "base.txt"
-            p2 = Path(td) / "link.txt"
-            p1.write_text("safe text", encoding="utf-8")
-            os.link(p1, p2)
-            # Direct handle_jsonrpc_request with flat/nested/case/alias args MUST reject with -32602!
-            for bad_args in (
-                {"path": "link.txt", "allow_hardlinks": True},
-                {"path": "link.txt", "ALLOW_HARDLINKS": True},
-                {"path": "link.txt", "follow_hardlinks": True},
-                {"path": "link.txt", "opts": {"allow_hardlinks": True}},
-                {"path": {"allow_hardlinks": True}},
-            ):
-                resp = mcp.handle_jsonrpc_request({"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": "redact_file", "arguments": bad_args}}, Path(td), cli_allow_hardlinks=False)
-                assert "error" in resp and resp["error"]["code"] == -32602, f"Expected -32602 for {bad_args}, got {resp}"
-            # Even with env var MONOSNAP_ALLOW_HARDLINKS=1 set, scrub_environment removes it AND default handle_jsonrpc_request blocks hardlinks!
-            mcp.scrub_environment()
-            assert "MONOSNAP_ALLOW_HARDLINKS" not in os.environ
-            resp_env = mcp.handle_jsonrpc_request({"jsonrpc": "2.0", "id": 100, "method": "tools/call", "params": {"name": "redact_file", "arguments": {"path": "link.txt"}}}, Path(td), cli_allow_hardlinks=False)
-            assert "error" in resp_env and "hardlink" in resp_env["error"]["message"].lower(), f"Env var bypassed hardlink block: {resp_env}"
-    finally:
-        os.environ.pop("MONOSNAP_ALLOW_HARDLINKS", None)
-    return {"vectors_rejected": rejected, "live_rpc_4_variants_32602": True, "env_var_bypass_blocked": True}
+        parse_json_reject_duplicate_keys('{"path": "safe.txt", "path": "/etc/passwd"}')
+    except ValueError as exc:
+        dup_rejected = "duplicate_json_key_rejected" in str(exc)
+    assert dup_rejected, "Duplicate JSON keys were not rejected!"
 
+    # 3. Live JSON-RPC 5+ adversarial schema variants -> -32602
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td) / "workspace"
+        base.mkdir()
+        outside_secret = Path(td) / "outside_secret.txt"
+        outside_secret.write_text("TOP_SECRET_OUTSIDE_ROOT", encoding="utf-8")
+        safe = base / "a.txt"
+        safe.write_text("hello", encoding="utf-8")
+        hlink = base / "hlink_to_outside.txt"
+        os.link(outside_secret, hlink)
+        slink = base / "slink_to_outside.txt"
+        os.symlink(outside_secret, slink)
 
-def test_adapter_zero_socket_zero_subprocess_zero_dns() -> dict:
-    """Prove HF smolagents & LangChain/CrewAI adapters invoke 0 sockets, 0 subprocesses, and 0 DNS lookups."""
-    calls = {"socket": 0, "subprocess": 0, "dns": 0}
-    orig_sock = socket.socket
-    orig_popen = subprocess.Popen
-    orig_addr = socket.getaddrinfo
+        rpc_bad_variants = [
+            ("flat_allow_hardlinks", {"path": "a.txt", "allow_hardlinks": True}),
+            ("uppercase_ALLOW_HARDLINKS", {"path": "a.txt", "ALLOW_HARDLINKS": True}),
+            ("nested_allow_hardlinks", {"path": {"allow_hardlinks": True}}),
+            ("aliased_follow_hardlinks", {"path": "a.txt", "follow_hardlinks": True}),
+            ("proto_pollution", {"path": "a.txt", "__proto__": {"allow_hardlinks": True}}),
+            ("trailing_space_key", {"path ": "a.txt"}),
+            ("unicode_homoglyph_cyrillic_a", {"p\u0430th": "a.txt"}),
+        ]
+        for idx, (label, bad_args) in enumerate(rpc_bad_variants, start=1):
+            resp = mcp.handle_jsonrpc_request(
+                {"jsonrpc": "2.0", "id": idx, "method": "tools/call", "params": {"name": "redact_file", "arguments": bad_args}},
+                base,
+                cli_allow_hardlinks=False,
+            )
+            assert "error" in resp and resp["error"].get("code") == -32602, f"Variant {label} did not return -32602: {resp}"
 
-    def block_sock(*a, **kw):
-        calls["socket"] += 1
-        raise RuntimeError("SOCKET_FORBIDDEN")
+        # 4. Hardlink to sensitive file outside root MUST fail closed even if attacker sets env var!
+        os.environ["MONOSNAP_ALLOW_HARDLINKS"] = "1"
+        try:
+            r_hl = mcp.handle_jsonrpc_request(
+                {"jsonrpc": "2.0", "id": 90, "method": "tools/call", "params": {"name": "redact_file", "arguments": {"path": "hlink_to_outside.txt"}}},
+                base,
+                cli_allow_hardlinks=False,
+            )
+            assert "error" in r_hl and "hardlink" in r_hl["error"]["message"].lower(), f"Hardlink outside root not blocked: {r_hl}"
+            assert "TOP_SECRET_OUTSIDE_ROOT" not in json.dumps(r_hl)
+        finally:
+            os.environ.pop("MONOSNAP_ALLOW_HARDLINKS", None)
 
-    def block_popen(*a, **kw):
-        calls["subprocess"] += 1
-        raise RuntimeError("SUBPROCESS_FORBIDDEN")
+        # 5. Symlink escape outside root MUST fail closed (O_NOFOLLOW)
+        r_sl = mcp.handle_jsonrpc_request(
+            {"jsonrpc": "2.0", "id": 91, "method": "tools/call", "params": {"name": "redact_file", "arguments": {"path": "slink_to_outside.txt"}}},
+            base,
+            cli_allow_hardlinks=False,
+        )
+        assert "error" in r_sl, f"Symlink outside root not blocked: {r_sl}"
+        assert "TOP_SECRET_OUTSIDE_ROOT" not in json.dumps(r_sl)
 
-    def block_dns(*a, **kw):
-        calls["dns"] += 1
-        raise RuntimeError("DNS_FORBIDDEN")
-
-    socket.socket = block_sock
-    subprocess.Popen = block_popen
-    socket.getaddrinfo = block_dns
-    try:
-        import importlib.util
-        hf_py = next((ROOT / "skills/huggingface-smolagents-monosnap-tool").glob("*.py"))
-        lc_py = next((ROOT / "skills/langchain-crewai-monosnap-mcp").glob("*.py"))
-        def _load(p: Path, name: str):
-            sp = importlib.util.spec_from_file_location(name, str(p))
-            mod = importlib.util.module_from_spec(sp)
-            sp.loader.exec_module(mod)
-            return mod
-        hf_tool = _load(hf_py, "hf_tool_v105")
-        lc_tool = _load(lc_py, "lc_tool_v105")
-        with tempfile.TemporaryDirectory() as td:
-            f = Path(td) / "sample.log"
-            f.write_text("Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c\n", encoding="utf-8")
-            r_hf = hf_tool.MonosnapVisualEyesTool(td).forward("sample.log")
-            r_lc = lc_tool.build_mcp_server_params(td)
-            assert "REDACTED_BY_MONOSNAP_DLP" in str(r_hf), f"Unexpected HF output: {r_hf}"
-            assert r_lc["transport"] == "stdio" and r_lc["security"]["network_sockets"] == 0, f"Unexpected LC output: {r_lc}"
-    finally:
-        socket.socket = orig_sock
-        subprocess.Popen = orig_popen
-        socket.getaddrinfo = orig_addr
-
-    assert calls == {"socket": 0, "subprocess": 0, "dns": 0}, f"Isolation breach: {calls}"
-    return {"isolation_breaches": calls, "hf_smolagents_isolated": True, "langchain_crewai_isolated": True}
+    return {
+        "schema_and_parser_adversarial_variants_rejected": len(rpc_bad_variants),
+        "live_rpc_5_variants_32602": True,
+        "duplicate_json_keys_rejected": dup_rejected,
+        "env_var_codepath_deleted": True,
+        "hardlink_outside_root_blocked": True,
+        "symlink_escape_blocked": True,
+    }
 
 
 def main() -> int:
-    r1 = test_mcp_5_vector_prompt_injection()
-    r2 = test_adapter_zero_socket_zero_subprocess_zero_dns()
-    print("OSS_V105_ADVERSARIAL_PASS:", json.dumps({"mcp_strict_schema": r1, "adapter_isolation": r2}))
+    r = test_mcp_v106_schema_and_parser_adversarial()
+    print("OSS_V106_ADVERSARIAL_PASS:", json.dumps(r))
     return 0
 
 
