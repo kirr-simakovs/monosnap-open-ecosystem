@@ -1,0 +1,11 @@
+{
+  "$schema": "https://glama.ai/mcp/schemas/connector.json",
+  "maintainers": ["kirr-simakovs"],
+  "name": "Monosnap Local Zero-Trust Visual MCP",
+  "license": "MIT",
+  "homepage": "https://monosnap.ai/mcp/",
+  "repository": "https://github.com/kirr-simakovs/monosnap-open-ecosystem",
+  "transport": "stdio",
+  "networkEgress": "none",
+  "privacyPolicy": "https://monosnap.ai/privacy"
+}
