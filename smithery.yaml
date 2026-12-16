@@ -1,0 +1,16 @@
+# Smithery.ai Local MCP Listing Manifest (Zero Secrets, Read-Only Local Stdio)
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      captureDir:
+        type: string
+        description: Optional read-only local folder for Monosnap sanitized captures
+    additionalProperties: false
+  commandFunction: |-
+    (config) => ({
+      command: "npx",
+      args: ["-y", "@monosnap/mcp-server@1.0.6"],
+      env: config.captureDir ? { MONOSNAP_CAPTURE_DIR: config.captureDir } : {}
+    })
