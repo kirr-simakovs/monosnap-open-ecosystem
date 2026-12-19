@@ -3,7 +3,7 @@
   "name": "io.github.kirr-simakovs/monosnap-mcp",
   "title": "Monosnap Local Zero-Trust Visual MCP Server",
   "description": "Local stdio MCP bridge for sanitized screenshots, Apple Vision OCR & Pre-LLM DLP redaction (MIT).",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "repository": {
     "url": "https://github.com/kirr-simakovs/monosnap-open-ecosystem",
     "source": "github"
@@ -13,7 +13,7 @@
     {
       "registryType": "npm",
       "identifier": "@monosnap/mcp-server",
-      "version": "1.0.6",
+      "version": "1.0.7",
       "transport": {
         "type": "stdio"
       },
