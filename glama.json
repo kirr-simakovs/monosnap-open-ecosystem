@@ -1,11 +1,14 @@
 {
-  "$schema": "https://glama.ai/mcp/schemas/connector.json",
-  "maintainers": ["kirr-simakovs"],
-  "name": "Monosnap Local Zero-Trust Visual MCP",
-  "license": "MIT",
-  "homepage": "https://monosnap.ai/mcp/",
+  "$schema": "https://glama.ai/mcp/schemas/server.json",
+  "maintainers": [
+    "kirr-simakovs"
+  ],
   "repository": "https://github.com/kirr-simakovs/monosnap-open-ecosystem",
+  "version": "1.0.8",
   "transport": "stdio",
-  "networkEgress": "none",
-  "privacyPolicy": "https://monosnap.ai/privacy"
+  "security": {
+    "loopbackOnly": true,
+    "dlpRedactionOnDevice": true,
+    "filePermissions": "0600"
+  }
 }

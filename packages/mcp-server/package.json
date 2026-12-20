@@ -1,0 +1,43 @@
+{
+  "name": "@monosnap/mcp-server",
+  "version": "1.0.8",
+  "description": "Zero-Trust local macOS MCP bridge for Monosnap 7.2+ (on-device Apple Vision OCR, AX/UI-UX Control Feedback & fail-closed EN/RU DLP).",
+  "mcpName": "io.github.kirr-simakovs/monosnap-mcp-server",
+  "type": "module",
+  "main": "src/index.mjs",
+  "bin": {
+    "monosnap-mcp": "bin/monosnap-mcp.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    "server.json",
+    "glama.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/mcp-server.test.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "monosnap",
+    "macos",
+    "ocr",
+    "dlp",
+    "zero-trust",
+    "ai-agent",
+    "ui-ux"
+  ],
+  "author": "Kirr Simakovs <ai-lab@monosnap.ai> (https://www.linkedin.com/in/kirr-simakovs-364a69190/)",
+  "homepage": "https://monosnap.ai",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kirr-simakovs/monosnap-open-ecosystem.git"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

@@ -1,30 +1,20 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.kirr-simakovs/monosnap-mcp",
-  "title": "Monosnap Local Zero-Trust Visual MCP Server",
-  "description": "Local stdio MCP bridge for sanitized screenshots, Apple Vision OCR & Pre-LLM DLP redaction (MIT).",
-  "version": "1.0.7",
+  "name": "ai.monosnap/mcp-server",
+  "description": "Zero-Trust Local-First macOS Visual Feedback, AX/UI-UX Inspector & 0600 DLP MCP Server for Google Antigravity 2, Cursor, Claude Code & Codex.",
+  "version": "1.0.8",
   "repository": {
     "url": "https://github.com/kirr-simakovs/monosnap-open-ecosystem",
     "source": "github"
   },
-  "websiteUrl": "https://monosnap.ai/mcp/",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@monosnap/mcp-server",
-      "version": "1.0.7",
+      "version": "1.0.8",
       "transport": {
         "type": "stdio"
-      },
-      "environmentVariables": [
-        {
-          "name": "MONOSNAP_CAPTURE_DIR",
-          "description": "Optional local directory override for sanitized captures (read-only local filesystem, zero network egress).",
-          "isRequired": false,
-          "isSecret": false
-        }
-      ]
+      }
     }
   ]
 }
