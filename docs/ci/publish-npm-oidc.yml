@@ -1,0 +1,83 @@
+# Copyright (c) 2026 Kirr Simakovs / FractalOps.ai (https://fractalops.ai) & Monosnap.ai (https://monosnap.ai). All Rights Reserved.
+# Hardened via Phase 112 3/3 External Model Council (sonar-pro + gemini-4-hydrogen + gpt-6.2-sol):
+#  - Top-level permissions restricted to contents: read (ZERO top-level id-token: write).
+#  - Split build/verify job from isolated protected publish job (publishes vetted SHA-256 tarball only).
+#  - All third-party GitHub Actions pinned to immutable 40-char commit SHAs (verified 2026-12-20).
+#  - Bootstrap note: npm OIDC Trusted Publishing requires initial package namespace creation +
+#    binding (owner=kirr-simakovs, repo=monosnap-open-ecosystem, workflow=publish-npm-oidc.yml,
+#    environment=npm-release) on npmjs.com before first tokenless publish.
+
+name: Publish @monosnap/mcp-server (Zero-Trust OIDC Provenance)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-pack:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/mcp-server
+    steps:
+      - name: Checkout (SHA-pinned v4)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22 (SHA-pinned v4)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Verify Zero Runtime/Dev Dependencies & Run Unit Tests
+        run: |
+          node -e 'const p=require("./package.json"); if (Object.keys(p.dependencies||{}).length>0 || Object.keys(p.devDependencies||{}).length>0) process.exit(1);'
+          node --test
+
+      - name: Pack Immutable Tarball & Compute SHA-256
+        run: |
+          TARBALL=$(npm pack --quiet)
+          sha256sum "$TARBALL" > tarball.sha256
+          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
+        id: pack
+
+      - name: Upload Vetted Tarball Artifact (SHA-pinned v4)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: monosnap-mcp-tarball
+          path: |
+            packages/mcp-server/*.tgz
+            packages/mcp-server/tarball.sha256
+          retention-days: 1
+
+  publish-npm:
+    needs: verify-and-pack
+    runs-on: ubuntu-latest
+    environment: npm-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Setup Node.js 22 (SHA-pinned v4)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Download Vetted Tarball (SHA-pinned v4)
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: monosnap-mcp-tarball
+          path: dist-tarball
+
+      - name: Verify Tarball SHA-256 & Publish with OIDC SLSA Provenance
+        working-directory: dist-tarball
+        run: |
+          sha256sum -c tarball.sha256
+          TARBALL=$(awk '{print $2}' tarball.sha256)
+          npm publish "$TARBALL" --provenance --access public --ignore-scripts
