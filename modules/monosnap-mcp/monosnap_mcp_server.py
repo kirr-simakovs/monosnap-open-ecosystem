@@ -105,11 +105,53 @@ def read_capture_safe(root: Path, rel_str: str, allow_hardlinks: bool = False) -
         os.close(dfd)
 
 
-def handle_jsonrpc_request(req: dict, root: Path, cli_allow_hardlinks: bool = False) -> dict:
+MCP_TOOLS_MANIFEST = [
+    {
+        "name": "read_sanitized_capture",
+        "description": (
+            "Read a UTF-8 OCR/note capture inside MONOSNAP_CAPTURE_ROOT with openat(O_NOFOLLOW|O_DIRECTORY) "
+            "traversal defense, O_NONBLOCK FIFO guard, st_nlink==1 hardlink guard, and mandatory pre-LLM DLP redaction."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Relative file path inside MONOSNAP_CAPTURE_ROOT (max 32 KiB UTF-8 text).",
+                }
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    }
+]
+
+
+def handle_jsonrpc_request(req: dict, root: Path, cli_allow_hardlinks: bool = False) -> dict | None:
     rid = req.get("id")
     method = req.get("method")
+    if method == "notifications/initialized" or (rid is None and isinstance(method, str) and method.startswith("notifications/")):
+        return None
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "monosnap-mcp", "version": "1.0.9"},
+            },
+        }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": rid, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": rid, "result": {"tools": MCP_TOOLS_MANIFEST}}
     if method == "tools/call":
-        args_obj = (req.get("params") or {}).get("arguments")
+        params = req.get("params") or {}
+        tool_name = params.get("name")
+        if tool_name is not None and tool_name != "read_sanitized_capture":
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Unknown tool: {tool_name}"}}
+        args_obj = params.get("arguments")
         if not isinstance(args_obj, dict):
             return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "Invalid arguments object"}}
         extra_keys = set(args_obj.keys()) - ALLOWED_TOOL_ARG_KEYS
@@ -124,7 +166,7 @@ def handle_jsonrpc_request(req: dict, root: Path, cli_allow_hardlinks: bool = Fa
             return {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": clean}], "redactions": red}}
         except Exception as e:
             return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32001, "message": str(e)}}
-    return {"jsonrpc": "2.0", "id": rid, "result": {"server": "monosnap-mcp", "version": "1.0.6", "readonly": True}}
+    return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
 
 def main() -> int:
@@ -178,8 +220,9 @@ def main() -> int:
         if not line:
             continue
         resp = handle_jsonrpc_request(json.loads(line), root, cli_allow_hardlinks=args.allow_hardlinks)
-        sys.stdout.write(json.dumps(resp) + "\n")
-        sys.stdout.flush()
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
     return 0
 
 
