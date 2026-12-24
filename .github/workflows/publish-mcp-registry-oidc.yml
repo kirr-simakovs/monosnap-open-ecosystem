@@ -1,0 +1,36 @@
+# Copyright (c) 2026 Kirr Simakovs / FractalOps.ai (https://fractalops.ai) & Monosnap.ai (https://monosnap.ai). All Rights Reserved.
+name: Publish Official MCP Registry (GitHub OIDC)
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  validate-and-publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Self-Test & Stdio Introspection
+        run: |
+          python3 modules/monosnap-mcp/monosnap_mcp_server.py --self-test
+          mkdir -p /tmp/monosnap_test_captures
+          export MONOSNAP_CAPTURE_ROOT=/tmp/monosnap_test_captures
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n' \
+            | python3 modules/monosnap-mcp/monosnap_mcp_server.py | grep -q '"read_sanitized_capture"'
+      - name: Publish via mcp-publisher GitHub OIDC
+        working-directory: modules/monosnap-mcp
+        run: |
+          curl -fsSL https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz -o /tmp/mcp-publisher.tar.gz
+          tar -xzf /tmp/mcp-publisher.tar.gz -C /tmp
+          chmod +x /tmp/mcp-publisher
+          /tmp/mcp-publisher login github-oidc
+          /tmp/mcp-publisher publish
