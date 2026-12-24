@@ -1,5 +1,7 @@
 # Monosnap Open Ecosystem (`v1.0.9`)
 
+[![kirr-simakovs/monosnap-open-ecosystem MCP server](https://glama.ai/mcp/servers/kirr-simakovs/monosnap-open-ecosystem/badges/score.svg)](https://glama.ai/mcp/servers/kirr-simakovs/monosnap-open-ecosystem) [![Official MCP Registry v1.0.9](https://img.shields.io/badge/MCP_Registry-v1.0.9_ACTIVE-10b981)](https://registry.modelcontextprotocol.io/v0/servers?search=monosnap)
+
 Copyright (c) 2026 Kirr Simakovs / FractalOps.ai (https://fractalops.ai) & Monosnap.ai (https://monosnap.ai). All Rights Reserved.
 
 - **Author**: Kirr Simakovs (https://www.linkedin.com/in/kirr-simakovs-364a69190/ | https://github.com/kirr-simakovs)
