@@ -3,7 +3,7 @@
   "name": "io.github.kirr-simakovs/monosnap-mcp",
   "title": "Monosnap Local Zero-Trust MCP Server",
   "description": "Zero-trust local MCP server (4 read-only tools) with pre-LLM DLP, openat(O_NOFOLLOW) & 0 sockets.",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "repository": {
     "url": "https://github.com/kirr-simakovs/monosnap-open-ecosystem",
     "source": "github",

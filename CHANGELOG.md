@@ -1,5 +1,11 @@
 # Changelog — monosnap-open-ecosystem
 
+## v1.1.1 (2026-12-25)
+- **MCP `2025-11-25` Server Instructions & Glama TDQS Boost (`monosnap_mcp_server.py v1.1.1`)**:
+  - Added top-level `initialize.result.instructions` (`protocolVersion: 2025-11-25`, with backward-compatible negotiation for `2025-03-26`) guiding LLMs through the exact read-only workflow (`list_captures` / `search_captures` -> `get_capture_metadata` -> `read_sanitized_capture`).
+  - Sharpened all 4 tool descriptions with explicit action/target, when-to-use, when-not-to-use disambiguation, and exact byte/security limits (`<= 32 KiB UTF-8`, `isError: true` envelopes) targeting Glama TDQS `~4.8/5.0` (4/4 tools Grade A).
+  - Aligned README caps (`max_depth <= 3`, `<= 32 KiB UTF-8`), updated `server.json`, `modules/monosnap-mcp/server.json`, `glama.json`, `packages/mcp-server/package.json`, and regenerated `CHECKSUMS.sha256`.
+
 ## v1.1.0 (2026-12-25)
 - **4 Read-Only Zero-Network MCP Tools (`monosnap_mcp_server.py v1.1.0`)**: Expanded from 1 tool to 4 audited read-only tools (`read_sanitized_capture`, `list_captures`, `search_captures`, `get_capture_metadata`) with full MCP `2025-03-26` `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), `title`, and strict `additionalProperties: false` schemas.
 - **3/3 External Model Council Hardening**:

@@ -23,8 +23,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SERVER_VERSION = "1.1.0"
-PROTOCOL_VERSION = "2025-03-26"
+SERVER_VERSION = "1.1.1"
+PROTOCOL_VERSION = "2025-11-25"
+SUPPORTED_PROTOCOL_VERSIONS = frozenset({"2025-11-25", "2025-03-26"})
+SERVER_INSTRUCTIONS = (
+    "Monosnap local zero-network read-only MCP server for OCR sidecars and UTF-8 captures inside "
+    "MONOSNAP_CAPTURE_ROOT. Recommended workflow: (1) call list_captures to browse relative file paths "
+    "by directory or extension (never inspects file content), OR call search_captures only when searching "
+    "for a literal text phrase across files; (2) call get_capture_metadata before reading unfamiliar files "
+    "to verify size_bytes (<= 32 KiB UTF-8 cap), line_count, and sanitized_sha256; (3) call "
+    "read_sanitized_capture to fetch the full DLP-redacted UTF-8 body. All 4 tools are strictly read-only, "
+    "idempotent, local-only (0 outbound sockets), and redact credentials/secrets before returning text. "
+    "Policy, missing-file, or size errors return MCP isError: true with sanitized messages."
+)
 MAX_MCP_BYTES = 32 * 1024
 MAX_RPC_LINE_BYTES = 256 * 1024
 MAX_WALK_ENTRIES = 1000
@@ -450,18 +461,22 @@ MCP_TOOLS_MANIFEST = [
         "name": "list_captures",
         "title": "List Local Monosnap Captures",
         "description": (
-            "Discover and list safe, regular non-hidden UTF-8 capture files inside MONOSNAP_CAPTURE_ROOT "
-            "using fd-pinned openat(O_NOFOLLOW|O_DIRECTORY) traversal without following symlinks or exposing contents."
+            "Enumerate relative paths, byte sizes, extensions, and UTC timestamps of safe non-hidden UTF-8 "
+            "capture files inside MONOSNAP_CAPTURE_ROOT. Use FIRST to browse or paginate files by subdirectory "
+            "or extension (limit 1..100, offset >= 0, max_depth 0..3). Do NOT use to search file text "
+            "(use search_captures) or read file content (use read_sanitized_capture). Strictly read-only, "
+            "local-only, and skips symlinks, hardlinks, FIFOs, dotfiles, and files > 32 KiB via fd-pinned "
+            "openat(O_NOFOLLOW|O_DIRECTORY) without exposing contents."
         ),
         "annotations": READ_ONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
-                "subdir": {"type": "string", "description": "Optional relative subdirectory inside MONOSNAP_CAPTURE_ROOT."},
-                "extension": {"type": "string", "description": "Optional alphanumeric file extension filter without dot (e.g. 'md', 'txt')."},
-                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIST_LIMIT, "description": "Max records to return (1..100, default 25)."},
-                "offset": {"type": "integer", "minimum": 0, "maximum": MAX_WALK_ENTRIES, "description": "Pagination offset (default 0)."},
-                "max_depth": {"type": "integer", "minimum": 0, "maximum": MAX_LIST_DEPTH, "description": "Max recursion depth (0..3, default 2)."},
+                "subdir": {"type": "string", "description": "Optional relative non-hidden subdirectory inside MONOSNAP_CAPTURE_ROOT (default '')."},
+                "extension": {"type": "string", "description": "Optional alphanumeric file extension filter without leading dot (e.g. 'md', 'txt')."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIST_LIMIT, "description": "Max capture entries to return per page (1..100, default 25)."},
+                "offset": {"type": "integer", "minimum": 0, "maximum": MAX_WALK_ENTRIES, "description": "Zero-based pagination offset (0..1000, default 0)."},
+                "max_depth": {"type": "integer", "minimum": 0, "maximum": MAX_LIST_DEPTH, "description": "Max directory recursion depth (0..3, default 2)."},
             },
             "additionalProperties": False,
         },
@@ -470,18 +485,22 @@ MCP_TOOLS_MANIFEST = [
         "name": "search_captures",
         "title": "Search Sanitized Monosnap Captures",
         "description": (
-            "Perform bounded literal substring search across local UTF-8 Monosnap captures inside MONOSNAP_CAPTURE_ROOT. "
-            "Secrets are stripped into unsearchable spans BEFORE matching so raw credentials and DLP markers cannot be probed."
+            "Run a bounded literal substring search across local UTF-8 Monosnap captures inside "
+            "MONOSNAP_CAPTURE_ROOT and return up to 3 redacted line snippets per matching file. Use ONLY when "
+            "locating a known keyword or error phrase across files (query 1..120 chars, caps at 100 files / "
+            "512 KiB). Do NOT use to list directory entries (use list_captures) or fetch a full file "
+            "(use read_sanitized_capture). Strictly read-only and local-only; strips secrets into unsearchable "
+            "spans before matching and blocks [REDACTED marker probing."
         ),
         "annotations": READ_ONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "minLength": 1, "maxLength": MAX_QUERY_LEN, "description": "Literal substring to search (1..120 chars)."},
-                "subdir": {"type": "string", "description": "Optional relative subdirectory inside MONOSNAP_CAPTURE_ROOT."},
-                "extension": {"type": "string", "description": "Optional file extension filter without dot (e.g. 'md', 'txt')."},
+                "query": {"type": "string", "minLength": 1, "maxLength": MAX_QUERY_LEN, "description": "Non-empty literal substring to search (1..120 chars; DLP redaction markers blocked)."},
+                "subdir": {"type": "string", "description": "Optional relative non-hidden subdirectory inside MONOSNAP_CAPTURE_ROOT."},
+                "extension": {"type": "string", "description": "Optional alphanumeric file extension filter without leading dot (e.g. 'md', 'txt')."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": MAX_SEARCH_LIMIT, "description": "Max matching files to return (1..25, default 10)."},
-                "case_sensitive": {"type": "boolean", "description": "Case-sensitive match toggle (default false)."},
+                "case_sensitive": {"type": "boolean", "description": "Whether matching is case-sensitive (default false)."},
             },
             "required": ["query"],
             "additionalProperties": False,
@@ -491,14 +510,17 @@ MCP_TOOLS_MANIFEST = [
         "name": "get_capture_metadata",
         "title": "Inspect Monosnap Capture Metadata",
         "description": (
-            "Inspect non-sensitive metadata (size, UTC mtime, sanitized SHA-256, line/char counts) for a single capture "
-            "inside MONOSNAP_CAPTURE_ROOT without exposing raw file content or secret-presence oracle bits."
+            "Inspect non-sensitive metadata (size_bytes, sanitized_sha256, mtime_utc, line_count, char_count) "
+            "for a single capture file inside MONOSNAP_CAPTURE_ROOT. Use BEFORE read_sanitized_capture to verify "
+            "a capture exists, fits the 32 KiB UTF-8 cap, or changed since an earlier read. Do NOT use to read "
+            "file text (use read_sanitized_capture) or enumerate directories (use list_captures). Strictly "
+            "read-only, zero-network, and exposes no raw content or secret-count side channels."
         ),
         "annotations": READ_ONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Relative non-hidden file path inside MONOSNAP_CAPTURE_ROOT (max 32 KiB UTF-8)."}
+                "path": {"type": "string", "description": "Relative non-hidden file path inside MONOSNAP_CAPTURE_ROOT (must be regular UTF-8 file <= 32 KiB)."}
             },
             "required": ["path"],
             "additionalProperties": False,
@@ -508,14 +530,18 @@ MCP_TOOLS_MANIFEST = [
         "name": "read_sanitized_capture",
         "title": "Read Sanitized Monosnap Capture",
         "description": (
-            "Read a UTF-8 OCR/note capture inside MONOSNAP_CAPTURE_ROOT with fd-pinned openat(O_NOFOLLOW|O_DIRECTORY) "
-            "traversal defense, O_NONBLOCK FIFO guard, st_nlink==1 hardlink guard, and mandatory pre-LLM DLP redaction."
+            "Read the complete DLP-redacted UTF-8 text of a single capture or OCR sidecar file inside "
+            "MONOSNAP_CAPTURE_ROOT. Use AFTER discovering a path via list_captures or search_captures "
+            "(optionally checking size_bytes via get_capture_metadata first). Do NOT use to browse folders "
+            "(use list_captures) or search across multiple files (use search_captures). Strictly read-only, "
+            "local-only (0 sockets), enforces <= 32 KiB UTF-8 cap, zero NUL bytes, openat(O_NOFOLLOW|O_DIRECTORY), "
+            "O_NONBLOCK FIFO and st_nlink==1 hardlink guards, and returns MCP isError: true on policy/size errors."
         ),
         "annotations": READ_ONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Relative non-hidden file path inside MONOSNAP_CAPTURE_ROOT (max 32 KiB UTF-8)."}
+                "path": {"type": "string", "description": "Relative non-hidden file path inside MONOSNAP_CAPTURE_ROOT (must be regular UTF-8 file <= 32 KiB)."}
             },
             "required": ["path"],
             "additionalProperties": False,
@@ -544,13 +570,17 @@ def handle_jsonrpc_request(req: dict, root_or_fd: Path | int, cli_allow_hardlink
     if not has_id or method == "notifications/initialized" or (rid is None and isinstance(method, str) and method.startswith("notifications/")):
         return None
     if method == "initialize":
+        params = req.get("params") if isinstance(req.get("params"), dict) else {}
+        requested_proto = params.get("protocolVersion")
+        negotiated_proto = requested_proto if requested_proto in SUPPORTED_PROTOCOL_VERSIONS else PROTOCOL_VERSION
         return {
             "jsonrpc": "2.0",
             "id": rid,
             "result": {
-                "protocolVersion": PROTOCOL_VERSION,
+                "protocolVersion": negotiated_proto,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": "monosnap-mcp", "version": SERVER_VERSION},
+                "instructions": SERVER_INSTRUCTIONS,
             },
         }
     if method == "ping":
@@ -657,7 +687,14 @@ def main() -> int:
 
             root_fd = open_pinned_root_fd(root)
             try:
-                # 1. Verify tools/list exposes all 4 read-only annotated tools
+                # 1. Verify initialize exposes protocolVersion 2025-11-25 + server instructions AND tools/list exposes all 4 read-only annotated tools
+                r_init = handle_jsonrpc_request({"id": 100, "method": "initialize", "params": {}}, root_fd, False)
+                assert r_init["result"]["protocolVersion"] == "2025-11-25"
+                assert r_init["result"]["serverInfo"]["version"] == "1.1.1"
+                assert "list_captures" in r_init["result"]["instructions"] and "read_sanitized_capture" in r_init["result"]["instructions"]
+                r_init_legacy = handle_jsonrpc_request({"id": 101, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}, root_fd, False)
+                assert r_init_legacy["result"]["protocolVersion"] == "2025-03-26"
+
                 r_list_tools = handle_jsonrpc_request({"id": 0, "method": "tools/list"}, root_fd, False)
                 tools = r_list_tools["result"]["tools"]
                 assert [t["name"] for t in tools] == [
@@ -717,8 +754,8 @@ def main() -> int:
             ext.unlink()
             outside.rmdir()
             print(
-                f"MONOSNAP_MCP_V110_COUNCIL_HARDENED_SELF_TEST_PASS tools=4 fd_pinned_root=1 "
-                f"missing_name_rejected=1 isError_envelope=1 search_secret_and_marker_oracle_blocked=1 "
+                f"MONOSNAP_MCP_V111_COUNCIL_HARDENED_SELF_TEST_PASS tools=4 protocol=2025-11-25 instructions=1 "
+                f"fd_pinned_root=1 missing_name_rejected=1 isError_envelope=1 search_secret_and_marker_oracle_blocked=1 "
                 f"metadata_zero_oracle=1 env_scrubbed={scrubbed}"
             )
         return 0

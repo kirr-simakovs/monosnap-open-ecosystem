@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.kirr-simakovs/monosnap-mcp-server",
   "description": "Zero-Trust local macOS MCP bridge for Monosnap 7.2+ OCR, Control Feedback & EN/RU DLP.",
-  "version": "1.0.8",
+  "version": "1.1.1",
   "repository": {
     "url": "https://github.com/kirr-simakovs/monosnap-open-ecosystem",
     "source": "github"
@@ -11,7 +11,7 @@
     {
       "registryType": "npm",
       "identifier": "@monosnap/mcp-server",
-      "version": "1.0.8",
+      "version": "1.1.1",
       "transport": {
         "type": "stdio"
       }

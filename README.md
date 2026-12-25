@@ -1,6 +1,6 @@
-# Monosnap Open Ecosystem (`v1.1.0`)
+# Monosnap Open Ecosystem (`v1.1.1`)
 
-[![kirr-simakovs/monosnap-open-ecosystem MCP server](https://glama.ai/mcp/servers/kirr-simakovs/monosnap-open-ecosystem/badges/score.svg)](https://glama.ai/mcp/servers/kirr-simakovs/monosnap-open-ecosystem) [![Official MCP Registry v1.1.0](https://img.shields.io/badge/MCP_Registry-v1.1.0_ACTIVE-10b981)](https://registry.modelcontextprotocol.io/v0/servers?search=monosnap)
+[![kirr-simakovs/monosnap-open-ecosystem MCP server](https://glama.ai/mcp/servers/kirr-simakovs/monosnap-open-ecosystem/badges/score.svg)](https://glama.ai/mcp/servers/kirr-simakovs/monosnap-open-ecosystem) [![Official MCP Registry v1.1.1](https://img.shields.io/badge/MCP_Registry-v1.1.1_ACTIVE-10b981)](https://registry.modelcontextprotocol.io/v0/servers?search=monosnap)
 
 Copyright (c) 2026 Kirr Simakovs / FractalOps.ai (https://fractalops.ai) & Monosnap.ai (https://monosnap.ai). All Rights Reserved.
 
@@ -10,9 +10,9 @@ Copyright (c) 2026 Kirr Simakovs / FractalOps.ai (https://fractalops.ai) & Monos
 
 ## Included Open-Source Modules (Zero-Trust, Stdlib-Only)
 
-1. **`modules/monosnap-mcp/monosnap_mcp_server.py`** (`v1.1.0`) — Read-only local stdio MCP server (`protocolVersion: 2025-03-26`) exposing **4 audited read-only tools** with full MCP `ToolAnnotations` (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`):
-   - `read_sanitized_capture` — Read a single capture/sidecar file with mandatory pre-LLM secret & PII redaction.
-   - `list_captures` — Bounded, FD-pinned directory listing (`openat(O_NOFOLLOW|O_DIRECTORY)`) with extension filter, pagination (`limit`/`offset`), and depth cap (`max_depth <= 4`).
+1. **`modules/monosnap-mcp/monosnap_mcp_server.py`** (`v1.1.1`) — Read-only local stdio MCP server (`protocolVersion: 2025-11-25`, backward-compatible with `2025-03-26`) publishing `initialize.result.instructions` and exposing **4 audited read-only tools** with full MCP `ToolAnnotations` (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`):
+   - `read_sanitized_capture` — Read a single UTF-8 capture/sidecar file (`<= 32 KiB`) with mandatory pre-LLM secret & PII redaction.
+   - `list_captures` — Bounded, FD-pinned directory listing (`openat(O_NOFOLLOW|O_DIRECTORY)`) with extension filter, pagination (`limit`/`offset`), and depth cap (`max_depth <= 3`).
    - `search_captures` — Pre-LLM redacted full-text search across local OCR/JSON/text captures with zero secret-existence or `[REDACTED:*]` marker oracle leakage.
    - `get_capture_metadata` — Zero-oracle metadata lookup (sanitized SHA-256, byte size, UTC mtime, media classification) without exposing raw content or secret counts.
    - **Hardening**: Root FD pinning, `O_NONBLOCK` FIFO guard, hardlink rejection (`st_nlink > 1`), `additionalProperties: false` schema enforcement (`-32602`), MCP `isError: true` sanitized execution envelopes, startup env scrubbing, `0` network sockets, Docker-ready via root `Dockerfile`.
