@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.kirr-simakovs/monosnap-mcp",
   "title": "Monosnap Local Zero-Trust MCP Server",
-  "description": "Zero-trust local macOS MCP server for Monosnap captures with pre-LLM DLP & stdio JSON-RPC.",
-  "version": "1.0.9",
+  "description": "Zero-trust local MCP server (4 read-only tools) with pre-LLM DLP, openat(O_NOFOLLOW) & 0 sockets.",
+  "version": "1.1.0",
   "repository": {
     "url": "https://github.com/kirr-simakovs/monosnap-open-ecosystem",
     "source": "github",
