@@ -1,5 +1,11 @@
 # Changelog — monosnap-open-ecosystem
 
+## v1.1.3 (2026-12-26)
+- **Phase 132 3/3 External Model Council Hardening (`monosnap_mcp_server.py v1.1.3`)**:
+  - **P1 Raw Size Oracle Elimination (`list_captures`)**: Replaced exact raw `size_bytes` with coarse `size_bucket` (`<=4KiB`, `<=16KiB`, `<=32KiB`) so combining `list_captures` with `get_capture_metadata` (`sanitized_size_bytes`) cannot infer pre-vs-post redaction byte delta.
+  - **P1 Unconditional Credential-Context DLP & Full PEM Tail Suppression**: Explicit credential fields (`password`, `secret`, `token`, `api_key`, `auth`, `bearer`) are now redacted unconditionally (`16..160` chars, closing low-entropy password bypasses), and truncated `-----BEGIN ... PRIVATE KEY-----` blocks are suppressed to EOF.
+  - **P2 PUA Search Sentinel & Parser Hardening**: `search_captures` masks secrets using private-use sentinel `\ue000` (closing double-space probing) and rejects control/PUA query characters; `initialize` rejects explicit `protocolVersion: null` with `-32602`; `json.loads` catches `(JSONDecodeError, ValueError, RecursionError)` cleanly (`-32700`); simplified `os.scandir(cur_dfd)` without redundant `os.dup`.
+
 ## v1.1.2 (2026-12-26)
 - **Phase 131 3/3 External Model Council Hardening (`monosnap_mcp_server.py v1.1.2`)**:
   - **P1 `initialize` `protocolVersion` Type Guard & Top-Level `-32603` Catch-All**: Rejects non-string/unhashable `protocolVersion` payloads (e.g., list/dict/int) with JSON-RPC `-32602` instead of raising `TypeError`, and wraps the stdio dispatch loop in a catch-all returning sanitized `-32603 Internal error`.

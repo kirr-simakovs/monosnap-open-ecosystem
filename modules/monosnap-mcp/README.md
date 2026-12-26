@@ -1,4 +1,4 @@
-# `monosnap-mcp` (`v1.1.2`) — Read-Only Local Stdio MCP Server
+# `monosnap-mcp` (`v1.1.3`) — Read-Only Local Stdio MCP Server
 
 Connect local Monosnap captures & Apple Vision OCR sidecars to **Cursor**, **Claude Desktop**, or **Google Antigravity** over pure local stdio JSON-RPC 2.0 (`protocolVersion: 2025-11-25`, compatible with `2025-03-26`) — with `initialize.result.instructions`, **mandatory pre-LLM secret/PII redaction**, **0 outbound sockets**, **FD-pinned `openat(O_NOFOLLOW|O_DIRECTORY)` traversal**, and **zero-oracle metadata/search hardening**.
 

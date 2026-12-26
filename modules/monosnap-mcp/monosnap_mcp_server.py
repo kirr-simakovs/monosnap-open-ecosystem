@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Monosnap Local Stdio MCP Server v1.1.2 (MIT) — Read-Only, Zero Sockets, Council 3/3 Hardened.
-Remediated 100% P1/P2 findings from Phase 128 + Phase 131 Real 3/3 External Model Council (claude-sonnet-5-5 + gpt-6.2-sol + sonar-pro):
+"""Monosnap Local Stdio MCP Server v1.1.3 (MIT) — Read-Only, Zero Sockets, Council 3/3 Hardened.
+Remediated 100% P1/P2 findings from Phase 128 + Phase 131 + Phase 132 Real 3/3 External Model Council (claude-sonnet-5-5 + gpt-6.2-sol + sonar-pro):
 - 4 orthogonal read-only zero-network `verb_noun` snake_case tools with MCP 2025-11-25 ToolAnnotations & zero-oracle parity:
-  1) `list_captures`: bounded fd-pinned directory walk (`os.scandir(dir_fd)` capped at MAX_WALK_ENTRIES before sort, openat O_NOFOLLOW|O_DIRECTORY + fstat verification, hides dotfiles, skips symlinks/FIFOs/hardlinks)
-  2) `search_captures`: bounded literal search over PRE-REDACTED text with unsearchable secret mask (blocks `[REDACTED...]` & secret-count oracle leaks!)
+  1) `list_captures`: bounded fd-pinned directory walk (`os.scandir(cur_dfd)` capped at MAX_WALK_ENTRIES before sort, coarse `size_bucket` eliminating raw-vs-sanitized size delta oracles, hides dotfiles, skips symlinks/FIFOs/hardlinks)
+  2) `search_captures`: bounded literal search over PRE-REDACTED text masked with PUA sentinel `\ue000` (blocks double-space, `[REDACTED...]`, & secret-count oracle leaks!)
   3) `get_capture_metadata`: zero-oracle capture stats (`sanitized_size_bytes`, UTC mtime, `sanitized_sha256`, line/char counts; zero raw-size delta or secret-presence oracle bits)
-  4) `read_sanitized_capture`: zero-oracle sanitized capture reader (<= 32 KiB strict UTF-8, full-buffer NUL check, loop-to-EOF read, no redaction-count oracle field)
+  4) `read_sanitized_capture`: zero-oracle sanitized capture reader (<= 32 KiB strict UTF-8, full-buffer NUL check, loop-to-EOF read, unconditional credential-field DLP + full PEM tail suppression)
 - Startup-pinned `root_fd` via O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC (requires explicit MONOSNAP_CAPTURE_ROOT, never defaults to CWD '.').
-- Strict MCP 2025-11-25 (and backward-compatible 2025-03-26) protocol compliance: non-string `protocolVersion` rejected (-32602), missing/non-string `params.name` rejected (-32602), top-level JSON-RPC catch-all (-32603), notifications ignored silently, tool-execution failures return `result.isError = true` with sanitized messages (no host path leakage), bounded 256 KiB JSON-RPC frames.
+- Strict MCP 2025-11-25 (and backward-compatible 2025-03-26) protocol compliance: non-string/null `protocolVersion` rejected (-32602), missing/non-string `params.name` rejected (-32602), JSON parser ValueError/RecursionError -> -32700, top-level catch-all (-32603), notifications ignored silently, bounded 256 KiB JSON-RPC frames.
 Copyright (c) 2026 Kirr Simakovs / FractalOps.ai (https://fractalops.ai) & Monosnap.ai (https://monosnap.ai)."""
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SERVER_VERSION = "1.1.2"
+SERVER_VERSION = "1.1.3"
 PROTOCOL_VERSION = "2025-11-25"
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({"2025-11-25", "2025-03-26"})
 SERVER_INSTRUCTIONS = (
@@ -64,7 +64,7 @@ REDACT_PATTERNS = [
     re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,80}\b"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,256}\.[A-Za-z0-9_-]{10,1024}\.[A-Za-z0-9_-]{10,512}\b"),
     re.compile(r"-----BEGIN [A-Z0-9 ]{1,40}PRIVATE KEY-----[\s\S]{1,8192}?-----END [A-Z0-9 ]{1,40}PRIVATE KEY-----"),
-    re.compile(r"-----BEGIN [A-Z0-9 ]{1,40}PRIVATE KEY-----[\s\S]{0,8192}"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]{1,40}PRIVATE KEY-----[\s\S]*"),
 ]
 CTX_SECRET_RE = re.compile(
     r"(?i)((?:api[_-]?key|secret|token|password|auth|bearer)\s*[:=]\s*['\x22]?)([^\s'\"\x00]{16,160})(['\x22]?)"
@@ -72,6 +72,8 @@ CTX_SECRET_RE = re.compile(
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 EXT_SAFE_RE = re.compile(r"^[a-z0-9]{1,12}$")
 REDACT_MARKER_SEARCH_BLOCK_RE = re.compile(r"\[redacted", re.I)
+SEARCH_MASK_SENTINEL = "\ue000"
+DISALLOWED_QUERY_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\ue000-\uf8ff]")
 
 
 def scrub_environment() -> int:
@@ -101,13 +103,11 @@ def redact_before_llm(text: str, replacement: str = "[REDACTED_BY_MONOSNAP_DLP]"
     def _ctx_repl(m: re.Match[str]) -> str:
         nonlocal count
         val = m.group(2)
-        # Keep only explicit UUIDs unredacted; do NOT exempt raw hex secrets in token/secret/password contexts!
-        if UUID_RE.match(val):
+        # Council P1 Fix: Redact explicit credential contexts unconditionally (closing 16-19 char & low-entropy password leaks)
+        if val.startswith("[REDACTED"):
             return m.group(0)
-        if len(val) >= 20 and _entropy(val) >= 3.60:
-            count += 1
-            return m.group(1) + entropy_replacement + m.group(3)
-        return m.group(0)
+        count += 1
+        return m.group(1) + entropy_replacement + m.group(3)
 
     out = CTX_SECRET_RE.sub(_ctx_repl, out)
     return out, count
@@ -242,6 +242,14 @@ def _normalize_extension(ext: str | None) -> str | None:
     return cleaned
 
 
+def _size_bucket(nbytes: int) -> str:
+    if nbytes <= 4096:
+        return "<=4KiB"
+    if nbytes <= 16384:
+        return "<=16KiB"
+    return "<=32KiB"
+
+
 def list_captures_safe(
     root_or_fd: Path | int,
     subdir: str = "",
@@ -272,25 +280,18 @@ def list_captures_safe(
 
     def _walk(cur_dfd: int, rel_prefix: str, depth: int) -> None:
         nonlocal skipped_unsafe, truncated, visited_entries
-        # Enforce MAX_WALK_ENTRIES during lazy scandir iteration BEFORE sorting so huge directories cannot DoS memory/CPU
+        # Council P2 Fix: CPython os.scandir(int_fd) dups internally & never closes caller's fd; cap before sorting
         names: list[str] = []
-        dup_dfd = os.dup(cur_dfd)
-        try:
-            with os.scandir(dup_dfd) as it:
-                for entry in it:
-                    name = entry.name
-                    if name in (".", ".."):
-                        continue
-                    visited_entries += 1
-                    if visited_entries > MAX_WALK_ENTRIES:
-                        truncated = True
-                        break
-                    names.append(name)
-        finally:
-            try:
-                os.close(dup_dfd)
-            except OSError:
-                pass
+        with os.scandir(cur_dfd) as it:
+            for entry in it:
+                name = entry.name
+                if name in (".", ".."):
+                    continue
+                visited_entries += 1
+                if visited_entries > MAX_WALK_ENTRIES:
+                    truncated = True
+                    break
+                names.append(name)
         names.sort()
         for name in names:
             if name.startswith("."):
@@ -336,7 +337,7 @@ def list_captures_safe(
                     continue
                 discovered.append({
                     "path": rel_item,
-                    "size_bytes": int(st.st_size),
+                    "size_bucket": _size_bucket(int(st.st_size)),
                     "mtime_utc": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
                     "extension": item_ext,
                 })
@@ -380,6 +381,8 @@ def search_captures_safe(
         raise ValueError(f"query must be a non-empty string (<= {MAX_QUERY_LEN} chars)")
     if REDACT_MARKER_SEARCH_BLOCK_RE.search(query):
         raise ValueError("Querying DLP redaction markers is not allowed")
+    if DISALLOWED_QUERY_CHARS_RE.search(query):
+        raise ValueError("Query contains disallowed control or private-use characters")
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > MAX_SEARCH_LIMIT:
         raise ValueError(f"limit must be integer in [1, {MAX_SEARCH_LIMIT}]")
     if not isinstance(case_sensitive, bool):
@@ -408,19 +411,21 @@ def search_captures_safe(
         ext = item.get("extension") or ""
         if extension is None and ext not in DEFAULT_TEXT_EXTENSIONS:
             continue
-        if scanned_bytes + item["size_bytes"] > MAX_SEARCH_TOTAL_BYTES:
+        if scanned_bytes >= MAX_SEARCH_TOTAL_BYTES:
             search_truncated = True
             break
         try:
             body, raw, _ = _read_capture_with_stat(root_or_fd, rel_path, allow_hardlinks=allow_hardlinks)
         except Exception:
             continue
+        if scanned_bytes + len(raw) > MAX_SEARCH_TOTAL_BYTES:
+            search_truncated = True
+            break
         scanned_files += 1
         scanned_bytes += len(raw)
 
-        # CRITICAL CISO INVARIANT: Strip secrets into unsearchable empty spans BEFORE matching
-        # AND return display-redacted snippets WITHOUT secret-existence counts!
-        searchable_body, _ = redact_before_llm(body, replacement=" ", entropy_replacement=" ")
+        # CRITICAL CISO INVARIANT: Mask secrets with unsearchable PUA sentinel BEFORE matching (closes double-space oracle)
+        searchable_body, _ = redact_before_llm(body, replacement=SEARCH_MASK_SENTINEL, entropy_replacement=SEARCH_MASK_SENTINEL)
         display_body, _ = redact_before_llm(body)
         search_lines = searchable_body.splitlines()
         display_lines = display_body.splitlines()
@@ -587,9 +592,12 @@ def handle_jsonrpc_request(req: dict, root_or_fd: Path | int, cli_allow_hardlink
         if raw_params is not None and not isinstance(raw_params, dict):
             return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "Invalid initialize params object"}}
         params = raw_params if isinstance(raw_params, dict) else {}
-        requested_proto = params.get("protocolVersion")
-        if requested_proto is not None and not isinstance(requested_proto, str):
-            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "protocolVersion must be a string"}}
+        if "protocolVersion" in params:
+            requested_proto = params.get("protocolVersion")
+            if not isinstance(requested_proto, str):
+                return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "protocolVersion must be a string"}}
+        else:
+            requested_proto = None
         negotiated_proto = requested_proto if requested_proto in SUPPORTED_PROTOCOL_VERSIONS else PROTOCOL_VERSION
         return {
             "jsonrpc": "2.0",
@@ -705,17 +713,16 @@ def main() -> int:
 
             root_fd = open_pinned_root_fd(root)
             try:
-                # 1. Verify initialize exposes protocolVersion 2025-11-25 + server instructions AND rejects non-string protocolVersion (-32602)
+                # 1. Verify initialize exposes protocolVersion 2025-11-25 + server instructions AND rejects non-string/null protocolVersion (-32602)
                 r_init = handle_jsonrpc_request({"id": 100, "method": "initialize", "params": {}}, root_fd, False)
                 assert r_init["result"]["protocolVersion"] == "2025-11-25"
-                assert r_init["result"]["serverInfo"]["version"] == "1.1.2"
+                assert r_init["result"]["serverInfo"]["version"] == "1.1.3"
                 assert "list_captures" in r_init["result"]["instructions"] and "read_sanitized_capture" in r_init["result"]["instructions"]
                 r_init_legacy = handle_jsonrpc_request({"id": 101, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}, root_fd, False)
                 assert r_init_legacy["result"]["protocolVersion"] == "2025-03-26"
-                r_init_bad_list = handle_jsonrpc_request({"id": 102, "method": "initialize", "params": {"protocolVersion": ["2025-11-25"]}}, root_fd, False)
-                assert r_init_bad_list["error"]["code"] == -32602
-                r_init_bad_dict = handle_jsonrpc_request({"id": 103, "method": "initialize", "params": {"protocolVersion": {"v": "2025-11-25"}}}, root_fd, False)
-                assert r_init_bad_dict["error"]["code"] == -32602
+                for bad_p in (["2025-11-25"], {"v": "2025-11-25"}, None):
+                    r_bad = handle_jsonrpc_request({"id": 102, "method": "initialize", "params": {"protocolVersion": bad_p}}, root_fd, False)
+                    assert r_bad["error"]["code"] == -32602
 
                 r_list_tools = handle_jsonrpc_request({"id": 0, "method": "tools/list"}, root_fd, False)
                 tools = r_list_tools["result"]["tools"]
@@ -738,13 +745,14 @@ def main() -> int:
                 r_hl_cli = handle_jsonrpc_request({"id": 5, "method": "tools/call", "params": {"name": "read_sanitized_capture", "arguments": {"path": "hard.txt"}}}, root_fd, True)
                 r_ok = handle_jsonrpc_request({"id": 6, "method": "tools/call", "params": {"name": "read_sanitized_capture", "arguments": {"path": "ok.md"}}}, root_fd, False)
 
-                # 4. list_captures skips symlink/FIFO/hardlink/dotfiles via race-free fd open
+                # 4. list_captures skips symlink/FIFO/hardlink/dotfiles via race-free fd open & uses coarse size_bucket (no raw size_bytes oracle)
                 r_ls = handle_jsonrpc_request({"id": 7, "method": "tools/call", "params": {"name": "list_captures", "arguments": {"limit": 10}}}, root_fd, False)
                 ls_data = json.loads(r_ls["result"]["content"][0]["text"])
                 assert [c["path"] for c in ls_data["captures"]] == ["notes/release.txt", "ok.md"]
+                assert all("size_bucket" in c and "size_bytes" not in c for c in ls_data["captures"])
                 assert ls_data["skipped_unsafe_entries"] >= 4
 
-                # 5. search_captures matches safe text, blocks raw-secret oracle, AND blocks [REDACTED marker oracle!
+                # 5. search_captures matches safe text, blocks raw-secret, [REDACTED, double-space & PUA oracles!
                 r_search_ok = handle_jsonrpc_request({"id": 8, "method": "tools/call", "params": {"name": "search_captures", "arguments": {"query": "offline OCR"}}}, root_fd, False)
                 s_ok = json.loads(r_search_ok["result"]["content"][0]["text"])
                 assert s_ok["matched_files"] == 1 and s_ok["results"][0]["path"] == "notes/release.txt"
@@ -753,6 +761,12 @@ def main() -> int:
                 r_search_oracle = handle_jsonrpc_request({"id": 9, "method": "tools/call", "params": {"name": "search_captures", "arguments": {"query": "AK" + "IA1234"}}}, root_fd, False)
                 s_oracle = json.loads(r_search_oracle["result"]["content"][0]["text"])
                 assert s_oracle["matched_files"] == 0
+
+                r_dbl_space = handle_jsonrpc_request({"id": 90, "method": "tools/call", "params": {"name": "search_captures", "arguments": {"query": "note:  "}}}, root_fd, False)
+                assert json.loads(r_dbl_space["result"]["content"][0]["text"])["matched_files"] == 0
+
+                r_pua = handle_jsonrpc_request({"id": 92, "method": "tools/call", "params": {"name": "search_captures", "arguments": {"query": "\ue000"}}}, root_fd, False)
+                assert r_pua["result"]["isError"] is True
 
                 r_marker_oracle = handle_jsonrpc_request({"id": 91, "method": "tools/call", "params": {"name": "search_captures", "arguments": {"query": "[REDACTED"}}}, root_fd, False)
                 assert r_marker_oracle["result"]["isError"] is True
@@ -780,9 +794,9 @@ def main() -> int:
             ext.unlink()
             outside.rmdir()
             print(
-                f"MONOSNAP_MCP_V112_COUNCIL_HARDENED_SELF_TEST_PASS tools=4 protocol=2025-11-25 instructions=1 "
-                f"fd_pinned_root=1 proto_type_guard=1 bounded_scandir_walk=1 isError_envelope=1 "
-                f"zero_oracle_4of4=1 env_scrubbed={scrubbed}"
+                f"MONOSNAP_MCP_V113_COUNCIL_HARDENED_SELF_TEST_PASS tools=4 protocol=2025-11-25 instructions=1 "
+                f"fd_pinned_root=1 proto_null_guard=1 size_bucket=1 pua_search_mask=1 unconditional_ctx_dlp=1 "
+                f"env_scrubbed={scrubbed}"
             )
         return 0
 
@@ -809,7 +823,7 @@ def main() -> int:
                 continue
             try:
                 req = json.loads(line)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, ValueError, RecursionError):
                 sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}) + "\n")
                 sys.stdout.flush()
                 continue
