@@ -4,7 +4,7 @@
     "kirr-simakovs"
   ],
   "repository": "https://github.com/kirr-simakovs/monosnap-open-ecosystem",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "transport": "stdio",
   "security": {
     "loopbackOnly": true,

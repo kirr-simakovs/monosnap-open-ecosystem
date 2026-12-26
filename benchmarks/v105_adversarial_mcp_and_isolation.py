@@ -149,7 +149,24 @@ def test_mcp_v110_schema_and_parser_adversarial() -> dict:
             cli_allow_hardlinks=False,
         )
         meta_obj = json.loads(r_meta["result"]["content"][0]["text"])
-        assert "sanitized_sha256" in meta_obj and "redactions" not in meta_obj and "has_secrets" not in meta_obj, meta_obj
+        assert "sanitized_sha256" in meta_obj and "sanitized_size_bytes" in meta_obj and "size_bytes" not in meta_obj, meta_obj
+        assert "redactions" not in meta_obj and "has_secrets" not in meta_obj, meta_obj
+
+        # 7. v1.1.2 Council hardening: non-string protocolVersion rejected (-32602) & read_sanitized_capture omits redactions count
+        for bad_proto in (["2025-11-25"], {"v": "2025-11-25"}, 12345):
+            r_bad_init = mcp.handle_jsonrpc_request(
+                {"jsonrpc": "2.0", "id": 95, "method": "initialize", "params": {"protocolVersion": bad_proto}},
+                base,
+                cli_allow_hardlinks=False,
+            )
+            assert "error" in r_bad_init and r_bad_init["error"]["code"] == -32602, r_bad_init
+        r_read_ok = mcp.handle_jsonrpc_request(
+            {"jsonrpc": "2.0", "id": 96, "method": "tools/call", "params": {"name": "read_sanitized_capture", "arguments": {"path": "a.txt"}}},
+            base,
+            cli_allow_hardlinks=False,
+        )
+        assert "redactions" not in r_read_ok["result"], r_read_ok
+        assert "ghp_1234" not in r_read_ok["result"]["content"][0]["text"], r_read_ok
 
     return {
         "tools_verified": 4,

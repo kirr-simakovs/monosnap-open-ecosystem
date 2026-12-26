@@ -1,5 +1,12 @@
 # Changelog — monosnap-open-ecosystem
 
+## v1.1.2 (2026-12-26)
+- **Phase 131 3/3 External Model Council Hardening (`monosnap_mcp_server.py v1.1.2`)**:
+  - **P1 `initialize` `protocolVersion` Type Guard & Top-Level `-32603` Catch-All**: Rejects non-string/unhashable `protocolVersion` payloads (e.g., list/dict/int) with JSON-RPC `-32602` instead of raising `TypeError`, and wraps the stdio dispatch loop in a catch-all returning sanitized `-32603 Internal error`.
+  - **P2 Full 4/4 Zero-Oracle Parity**: `get_capture_metadata` now reports `sanitized_size_bytes` (post-redaction UTF-8 byte length) instead of raw `st.st_size` to eliminate raw-vs-sanitized size delta side channels; `read_sanitized_capture` drops the `redactions` count field from its result envelope.
+  - **P2 Bounded Lazy Directory Iteration**: `list_captures` enforces `MAX_WALK_ENTRIES` during lazy `os.scandir(dir_fd)` iteration BEFORE sorting so huge directories cannot cause unbounded memory/CPU spikes.
+  - **P2 Manifests & Docs Sync**: Synced module docstring (`v1.1.2`, `MCP 2025-11-25`), `server.json`, `modules/monosnap-mcp/server.json`, `glama.json`, `packages/mcp-server/{package.json,server.json}`, READMEs, adversarial suites (`v105`/`v106`), and regenerated `CHECKSUMS.sha256`.
+
 ## v1.1.1 (2026-12-25)
 - **MCP `2025-11-25` Server Instructions & Glama TDQS Boost (`monosnap_mcp_server.py v1.1.1`)**:
   - Added top-level `initialize.result.instructions` (`protocolVersion: 2025-11-25`, with backward-compatible negotiation for `2025-03-26`) guiding LLMs through the exact read-only workflow (`list_captures` / `search_captures` -> `get_capture_metadata` -> `read_sanitized_capture`).

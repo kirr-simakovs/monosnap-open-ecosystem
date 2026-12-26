@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Monosnap Local Stdio MCP Server v1.1.0 (MIT) — Read-Only, Zero Sockets, Council 3/3 Hardened.
-Remediated 100% P1/P2 findings from Phase 128 Real 3/3 External Model Council (claude-sonnet-5-5 + gpt-6.2-sol + sonar-pro):
-- 4 orthogonal read-only zero-network `verb_noun` snake_case tools with MCP 2025-03-26 ToolAnnotations:
-  1) `list_captures`: fd-pinned directory walk (openat O_NOFOLLOW|O_DIRECTORY + fstat verification, hides dotfiles, skips symlinks/FIFOs/hardlinks)
+"""Monosnap Local Stdio MCP Server v1.1.2 (MIT) — Read-Only, Zero Sockets, Council 3/3 Hardened.
+Remediated 100% P1/P2 findings from Phase 128 + Phase 131 Real 3/3 External Model Council (claude-sonnet-5-5 + gpt-6.2-sol + sonar-pro):
+- 4 orthogonal read-only zero-network `verb_noun` snake_case tools with MCP 2025-11-25 ToolAnnotations & zero-oracle parity:
+  1) `list_captures`: bounded fd-pinned directory walk (`os.scandir(dir_fd)` capped at MAX_WALK_ENTRIES before sort, openat O_NOFOLLOW|O_DIRECTORY + fstat verification, hides dotfiles, skips symlinks/FIFOs/hardlinks)
   2) `search_captures`: bounded literal search over PRE-REDACTED text with unsearchable secret mask (blocks `[REDACTED...]` & secret-count oracle leaks!)
-  3) `get_capture_metadata`: non-sensitive capture stats (size, UTC mtime, sanitized SHA-256, line/char counts; zero raw secrets & zero secret-presence oracle bits)
-  4) `read_sanitized_capture`: backward-compatible sanitized capture reader (<= 32 KiB strict UTF-8, full-buffer NUL check, loop-to-EOF read)
+  3) `get_capture_metadata`: zero-oracle capture stats (`sanitized_size_bytes`, UTC mtime, `sanitized_sha256`, line/char counts; zero raw-size delta or secret-presence oracle bits)
+  4) `read_sanitized_capture`: zero-oracle sanitized capture reader (<= 32 KiB strict UTF-8, full-buffer NUL check, loop-to-EOF read, no redaction-count oracle field)
 - Startup-pinned `root_fd` via O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC (requires explicit MONOSNAP_CAPTURE_ROOT, never defaults to CWD '.').
-- Strict MCP 2025-03-26 protocol compliance: missing/non-string `params.name` rejected (-32602), notifications ignored silently, tool-execution failures return `result.isError = true` with sanitized messages (no host path leakage), bounded 256 KiB JSON-RPC frames.
+- Strict MCP 2025-11-25 (and backward-compatible 2025-03-26) protocol compliance: non-string `protocolVersion` rejected (-32602), missing/non-string `params.name` rejected (-32602), top-level JSON-RPC catch-all (-32603), notifications ignored silently, tool-execution failures return `result.isError = true` with sanitized messages (no host path leakage), bounded 256 KiB JSON-RPC frames.
 Copyright (c) 2026 Kirr Simakovs / FractalOps.ai (https://fractalops.ai) & Monosnap.ai (https://monosnap.ai)."""
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SERVER_VERSION = "1.1.1"
+SERVER_VERSION = "1.1.2"
 PROTOCOL_VERSION = "2025-11-25"
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({"2025-11-25", "2025-03-26"})
 SERVER_INSTRUCTIONS = (
@@ -31,7 +31,7 @@ SERVER_INSTRUCTIONS = (
     "MONOSNAP_CAPTURE_ROOT. Recommended workflow: (1) call list_captures to browse relative file paths "
     "by directory or extension (never inspects file content), OR call search_captures only when searching "
     "for a literal text phrase across files; (2) call get_capture_metadata before reading unfamiliar files "
-    "to verify size_bytes (<= 32 KiB UTF-8 cap), line_count, and sanitized_sha256; (3) call "
+    "to verify sanitized_size_bytes (<= 32 KiB UTF-8 cap), line_count, and sanitized_sha256; (3) call "
     "read_sanitized_capture to fetch the full DLP-redacted UTF-8 body. All 4 tools are strictly read-only, "
     "idempotent, local-only (0 outbound sockets), and redact credentials/secrets before returning text. "
     "Policy, missing-file, or size errors return MCP isError: true with sanitized messages."
@@ -272,14 +272,27 @@ def list_captures_safe(
 
     def _walk(cur_dfd: int, rel_prefix: str, depth: int) -> None:
         nonlocal skipped_unsafe, truncated, visited_entries
-        names = sorted(os.listdir(cur_dfd))
+        # Enforce MAX_WALK_ENTRIES during lazy scandir iteration BEFORE sorting so huge directories cannot DoS memory/CPU
+        names: list[str] = []
+        dup_dfd = os.dup(cur_dfd)
+        try:
+            with os.scandir(dup_dfd) as it:
+                for entry in it:
+                    name = entry.name
+                    if name in (".", ".."):
+                        continue
+                    visited_entries += 1
+                    if visited_entries > MAX_WALK_ENTRIES:
+                        truncated = True
+                        break
+                    names.append(name)
+        finally:
+            try:
+                os.close(dup_dfd)
+            except OSError:
+                pass
+        names.sort()
         for name in names:
-            if name in (".", ".."):
-                continue
-            visited_entries += 1
-            if visited_entries > MAX_WALK_ENTRIES:
-                truncated = True
-                return
             if name.startswith("."):
                 skipped_unsafe += 1
                 continue
@@ -441,7 +454,7 @@ def get_capture_metadata_safe(root_or_fd: Path | int, rel_str: str, allow_hardli
     sanitized_bytes = sanitized.encode("utf-8")
     return {
         "path": "/".join(_split_safe_rel_path(rel_str, allow_empty=False)),
-        "size_bytes": int(st.st_size),
+        "sanitized_size_bytes": len(sanitized_bytes),
         "sanitized_sha256": hashlib.sha256(sanitized_bytes).hexdigest(),
         "mtime_utc": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
         "line_count": len(sanitized.splitlines()),
@@ -510,11 +523,11 @@ MCP_TOOLS_MANIFEST = [
         "name": "get_capture_metadata",
         "title": "Inspect Monosnap Capture Metadata",
         "description": (
-            "Inspect non-sensitive metadata (size_bytes, sanitized_sha256, mtime_utc, line_count, char_count) "
+            "Inspect non-sensitive metadata (sanitized_size_bytes, sanitized_sha256, mtime_utc, line_count, char_count) "
             "for a single capture file inside MONOSNAP_CAPTURE_ROOT. Use BEFORE read_sanitized_capture to verify "
             "a capture exists, fits the 32 KiB UTF-8 cap, or changed since an earlier read. Do NOT use to read "
             "file text (use read_sanitized_capture) or enumerate directories (use list_captures). Strictly "
-            "read-only, zero-network, and exposes no raw content or secret-count side channels."
+            "read-only, zero-network, and exposes no raw content, raw-size delta, or secret-count side channels."
         ),
         "annotations": READ_ONLY_ANNOTATIONS,
         "inputSchema": {
@@ -532,7 +545,7 @@ MCP_TOOLS_MANIFEST = [
         "description": (
             "Read the complete DLP-redacted UTF-8 text of a single capture or OCR sidecar file inside "
             "MONOSNAP_CAPTURE_ROOT. Use AFTER discovering a path via list_captures or search_captures "
-            "(optionally checking size_bytes via get_capture_metadata first). Do NOT use to browse folders "
+            "(optionally checking sanitized_size_bytes via get_capture_metadata first). Do NOT use to browse folders "
             "(use list_captures) or search across multiple files (use search_captures). Strictly read-only, "
             "local-only (0 sockets), enforces <= 32 KiB UTF-8 cap, zero NUL bytes, openat(O_NOFOLLOW|O_DIRECTORY), "
             "O_NONBLOCK FIFO and st_nlink==1 hardlink guards, and returns MCP isError: true on policy/size errors."
@@ -570,8 +583,13 @@ def handle_jsonrpc_request(req: dict, root_or_fd: Path | int, cli_allow_hardlink
     if not has_id or method == "notifications/initialized" or (rid is None and isinstance(method, str) and method.startswith("notifications/")):
         return None
     if method == "initialize":
-        params = req.get("params") if isinstance(req.get("params"), dict) else {}
+        raw_params = req.get("params")
+        if raw_params is not None and not isinstance(raw_params, dict):
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "Invalid initialize params object"}}
+        params = raw_params if isinstance(raw_params, dict) else {}
         requested_proto = params.get("protocolVersion")
+        if requested_proto is not None and not isinstance(requested_proto, str):
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "protocolVersion must be a string"}}
         negotiated_proto = requested_proto if requested_proto in SUPPORTED_PROTOCOL_VERSIONS else PROTOCOL_VERSION
         return {
             "jsonrpc": "2.0",
@@ -611,8 +629,8 @@ def handle_jsonrpc_request(req: dict, root_or_fd: Path | int, cli_allow_hardlink
                 if not isinstance(path_arg, str):
                     return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "path must be a string"}}
                 body = read_capture_safe(root_or_fd, path_arg, allow_hardlinks=cli_allow_hardlinks)
-                clean, red = redact_before_llm(body)
-                return {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": clean}], "isError": False, "redactions": red}}
+                clean, _ = redact_before_llm(body)
+                return {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": clean}], "isError": False}}
 
             if tool_name == "list_captures":
                 data = list_captures_safe(
@@ -687,13 +705,17 @@ def main() -> int:
 
             root_fd = open_pinned_root_fd(root)
             try:
-                # 1. Verify initialize exposes protocolVersion 2025-11-25 + server instructions AND tools/list exposes all 4 read-only annotated tools
+                # 1. Verify initialize exposes protocolVersion 2025-11-25 + server instructions AND rejects non-string protocolVersion (-32602)
                 r_init = handle_jsonrpc_request({"id": 100, "method": "initialize", "params": {}}, root_fd, False)
                 assert r_init["result"]["protocolVersion"] == "2025-11-25"
-                assert r_init["result"]["serverInfo"]["version"] == "1.1.1"
+                assert r_init["result"]["serverInfo"]["version"] == "1.1.2"
                 assert "list_captures" in r_init["result"]["instructions"] and "read_sanitized_capture" in r_init["result"]["instructions"]
                 r_init_legacy = handle_jsonrpc_request({"id": 101, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}, root_fd, False)
                 assert r_init_legacy["result"]["protocolVersion"] == "2025-03-26"
+                r_init_bad_list = handle_jsonrpc_request({"id": 102, "method": "initialize", "params": {"protocolVersion": ["2025-11-25"]}}, root_fd, False)
+                assert r_init_bad_list["error"]["code"] == -32602
+                r_init_bad_dict = handle_jsonrpc_request({"id": 103, "method": "initialize", "params": {"protocolVersion": {"v": "2025-11-25"}}}, root_fd, False)
+                assert r_init_bad_dict["error"]["code"] == -32602
 
                 r_list_tools = handle_jsonrpc_request({"id": 0, "method": "tools/list"}, root_fd, False)
                 tools = r_list_tools["result"]["tools"]
@@ -735,11 +757,12 @@ def main() -> int:
                 r_marker_oracle = handle_jsonrpc_request({"id": 91, "method": "tools/call", "params": {"name": "search_captures", "arguments": {"query": "[REDACTED"}}}, root_fd, False)
                 assert r_marker_oracle["result"]["isError"] is True
 
-                # 6. get_capture_metadata returns sanitized SHA-256 with ZERO raw secrets & ZERO secret-presence oracle fields
+                # 6. get_capture_metadata returns sanitized_size_bytes + sanitized_sha256 with ZERO raw-size delta or secret-presence oracle fields
                 r_meta = handle_jsonrpc_request({"id": 10, "method": "tools/call", "params": {"name": "get_capture_metadata", "arguments": {"path": "ok.md"}}}, root_fd, False)
                 meta_txt = r_meta["result"]["content"][0]["text"]
                 meta_data = json.loads(meta_txt)
                 assert "sanitized_sha256" in meta_data and len(meta_data["sanitized_sha256"]) == 64
+                assert "sanitized_size_bytes" in meta_data and "size_bytes" not in meta_data
                 assert "has_sensitive_tokens" not in meta_data and "redaction_count" not in meta_data
                 assert ("AK" + "IA1234") not in meta_txt and "Z9kL3mP8" not in meta_txt
 
@@ -747,16 +770,19 @@ def main() -> int:
                 assert r_fifo["result"]["isError"] is True and r_hl_def["result"]["isError"] is True and r_hidden["result"]["isError"] is True
                 assert "error" in r_hl_inj and r_hl_inj["error"]["code"] == -32602
                 assert r_hl_cli["result"]["content"][0]["text"] == "secret"
-                assert r_ok["result"]["redactions"] == 2 and "550e8400-e29b-41d4-a716-446655440000" in r_ok["result"]["content"][0]["text"]
+                assert "redactions" not in r_ok["result"]
+                ok_text = r_ok["result"]["content"][0]["text"]
+                assert "[REDACTED" in ok_text and ("AK" + "IA1234") not in ok_text and "Z9kL3mP8" not in ok_text
+                assert "550e8400-e29b-41d4-a716-446655440000" in ok_text
             finally:
                 os.close(root_fd)
             (root / "hard.txt").unlink()
             ext.unlink()
             outside.rmdir()
             print(
-                f"MONOSNAP_MCP_V111_COUNCIL_HARDENED_SELF_TEST_PASS tools=4 protocol=2025-11-25 instructions=1 "
-                f"fd_pinned_root=1 missing_name_rejected=1 isError_envelope=1 search_secret_and_marker_oracle_blocked=1 "
-                f"metadata_zero_oracle=1 env_scrubbed={scrubbed}"
+                f"MONOSNAP_MCP_V112_COUNCIL_HARDENED_SELF_TEST_PASS tools=4 protocol=2025-11-25 instructions=1 "
+                f"fd_pinned_root=1 proto_type_guard=1 bounded_scandir_walk=1 isError_envelope=1 "
+                f"zero_oracle_4of4=1 env_scrubbed={scrubbed}"
             )
         return 0
 
@@ -787,7 +813,11 @@ def main() -> int:
                 sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}) + "\n")
                 sys.stdout.flush()
                 continue
-            resp = handle_jsonrpc_request(req, root_fd, cli_allow_hardlinks=args.allow_hardlinks)
+            try:
+                resp = handle_jsonrpc_request(req, root_fd, cli_allow_hardlinks=args.allow_hardlinks)
+            except Exception:
+                rid_fallback = req.get("id") if isinstance(req, dict) else None
+                resp = {"jsonrpc": "2.0", "id": rid_fallback, "error": {"code": -32603, "message": "Internal error"}}
             if resp is not None:
                 sys.stdout.write(json.dumps(resp) + "\n")
                 sys.stdout.flush()
