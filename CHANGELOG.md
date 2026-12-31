@@ -7,6 +7,7 @@
   - **Short & Spaced Quoted Passwords, PGP/PEM, `whsec_`, Email PII, Unicode & Entropy**: Fixes quoted/unquoted key-value redaction (`>= 4` chars unquoted; quoted passphrases with spaces & escaped quotes), `-----BEGIN PGP PRIVATE KEY BLOCK-----` + truncated private keys, `whsec_` webhook secrets, email PII, strips invisible Unicode format/zero-width obfuscators (`U+200B..U+200F`, `U+FEFF`, `U+2060..U+2069`), and wires up calibrated Shannon `_entropy()` catch-all (`>= 28` chars, `3+` classes, `H >= 4.5`) with zero false positives on UUIDs or Git SHAs.
   - **Zero-Oracle Search Parity & Companion Package Hardening**: Verified `35/35` adversarial DLP cases, `15/15` zero-oracle `search_captures` probes (`0` leaks), `5/5` benign controls, 100% redaction idempotence, and hardened companion Node.js `packages/mcp-server/src/dlp.mjs` (`7/7` tests). Reported responsibly via coordinated vulnerability disclosure (attribution pending researcher consent).
 
+  - **Researcher Attribution (`MS-CVD-2026-001` / `GHSA-5w4r-4v3m-fvp5`):** Responsibly disclosed by **Salma Azzahra** (credited by full name with researcher consent; zero email or private PII disclosed).
 ## v1.1.3 (2026-12-26)
 - **Phase 132 3/3 External Model Council Hardening (`monosnap_mcp_server.py v1.1.3`)**:
   - **P1 Raw Size Oracle Elimination (`list_captures`)**: Replaced exact raw `size_bytes` with coarse `size_bucket` (`<=4KiB`, `<=16KiB`, `<=32KiB`) so combining `list_captures` with `get_capture_metadata` (`sanitized_size_bytes`) cannot infer pre-vs-post redaction byte delta.
