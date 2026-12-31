@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Monosnap Local Stdio MCP Server v1.1.3 (MIT) — Read-Only, Zero Sockets, Council 3/3 Hardened.
-Remediated 100% P1/P2 findings from Phase 128 + Phase 131 + Phase 132 Real 3/3 External Model Council (claude-sonnet-5-5 + gpt-6.2-sol + sonar-pro):
+"""Monosnap Local Stdio MCP Server v1.1.4 (MIT) — Read-Only, Zero Sockets, Council 3/3 + CVD Hardened.
+Remediated P0 Pre-LLM DLP redaction bypasses (JSON credential fields, opaque Bearer/Basic/Token headers,
+short & spaced/quoted passwords, Cookie/session headers, URL-embedded credentials, whsec_, PGP/PEM private
+key blocks, email PII, zero-width Unicode obfuscation, escaped JSON strings, wired Shannon entropy fallback,
+and zero-oracle search_captures parity) + Phase 128/131/132 Council 3/3 hardening:
 - 4 orthogonal read-only zero-network `verb_noun` snake_case tools with MCP 2025-11-25 ToolAnnotations & zero-oracle parity:
   1) `list_captures`: bounded fd-pinned directory walk (`os.scandir(cur_dfd)` capped at MAX_WALK_ENTRIES before sort, coarse `size_bucket` eliminating raw-vs-sanitized size delta oracles, hides dotfiles, skips symlinks/FIFOs/hardlinks)
   2) `search_captures`: bounded literal search over PRE-REDACTED text masked with PUA sentinel `\ue000` (blocks double-space, `[REDACTED...]`, & secret-count oracle leaks!)
   3) `get_capture_metadata`: zero-oracle capture stats (`sanitized_size_bytes`, UTC mtime, `sanitized_sha256`, line/char counts; zero raw-size delta or secret-presence oracle bits)
-  4) `read_sanitized_capture`: zero-oracle sanitized capture reader (<= 32 KiB strict UTF-8, full-buffer NUL check, loop-to-EOF read, unconditional credential-field DLP + full PEM tail suppression)
+  4) `read_sanitized_capture`: zero-oracle sanitized capture reader (<= 32 KiB strict UTF-8, full-buffer NUL check, loop-to-EOF read, structural JSON + multi-layer credential DLP + full PEM/PGP tail suppression)
 - Startup-pinned `root_fd` via O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC (requires explicit MONOSNAP_CAPTURE_ROOT, never defaults to CWD '.').
 - Strict MCP 2025-11-25 (and backward-compatible 2025-03-26) protocol compliance: non-string/null `protocolVersion` rejected (-32602), missing/non-string `params.name` rejected (-32602), JSON parser ValueError/RecursionError -> -32700, top-level catch-all (-32603), notifications ignored silently, bounded 256 KiB JSON-RPC frames.
 Copyright (c) 2026 Kirr Simakovs / FractalOps.ai (https://fractalops.ai) & Monosnap.ai (https://monosnap.ai)."""
@@ -19,11 +22,13 @@ import os
 import re
 import stat
 import sys
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
-SERVER_VERSION = "1.1.3"
+SERVER_VERSION = "1.1.4"
 PROTOCOL_VERSION = "2025-11-25"
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({"2025-11-25", "2025-03-26"})
 SERVER_INSTRUCTIONS = (
@@ -54,21 +59,98 @@ TOOL_ALLOWED_ARG_KEYS: dict[str, frozenset[str]] = {
     "get_capture_metadata": frozenset({"path"}),
 }
 
+INVISIBLE_FORMAT_RE = re.compile(r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
+
 REDACT_PATTERNS = [
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"-----BEGIN (?:[A-Z0-9 ]{0,48})PRIVATE KEY(?: BLOCK)?-----[\s\S]{1,16384}?-----END (?:[A-Z0-9 ]{0,48})PRIVATE KEY(?: BLOCK)?-----"),
+    re.compile(r"-----BEGIN (?:[A-Z0-9 ]{0,48})PRIVATE KEY(?: BLOCK)?-----[\s\S]*"),
+    re.compile(r"\b(?:AKIA|ASIA|AIDA|AROA)[0-9A-Z]{16}\b"),
     re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,255}\b"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,255}\b"),
-    re.compile(r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,128}\b"),
-    re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,160}\b"),
+    re.compile(r"\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{12,128}\b"),
+    re.compile(r"\bwhsec_[A-Za-z0-9+/=_-]{12,160}\b"),
+    re.compile(r"\bsk-(?:proj-|ant-|svcacct-)?[A-Za-z0-9_-]{20,160}\b"),
+    re.compile(r"\bVENICE_INFERENCE_KEY_[A-Za-z0-9_-]{8,160}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
-    re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,80}\b"),
+    re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,120}\b"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,256}\.[A-Za-z0-9_-]{10,1024}\.[A-Za-z0-9_-]{10,512}\b"),
-    re.compile(r"-----BEGIN [A-Z0-9 ]{1,40}PRIVATE KEY-----[\s\S]{1,8192}?-----END [A-Z0-9 ]{1,40}PRIVATE KEY-----"),
-    re.compile(r"-----BEGIN [A-Z0-9 ]{1,40}PRIVATE KEY-----[\s\S]*"),
+    re.compile(r"\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,128}\.[A-Za-z]{2,24}\b"),
 ]
-CTX_SECRET_RE = re.compile(
-    r"(?i)((?:api[_-]?key|secret|token|password|auth|bearer)\s*[:=]\s*['\x22]?)([^\s'\"\x00]{16,160})(['\x22]?)"
+
+# Explicit HTTP Authorization headers (Bearer, Basic, Token, ApiKey, Digest, AWS4, OAuth, HMAC — any length >= 1, supports RFC folded continuation lines!)
+AUTH_HEADER_RE = re.compile(
+    r"(?im)((?:proxy-)?authorization[ \t]*[:=][ \t]*['\x22]?(?:bearer|basic|token|apikey|api-key|digest|aws4-hmac-sha256|oauth|hmac)[ \t]+)([^\r\n'\"\x00]{1,512}(?:\r?\n[ \t]+[^\r\n'\"\x00]{1,512})*)"
 )
+STANDALONE_AUTH_SCHEME_RE = re.compile(
+    r"(?i)\b((?:bearer|basic)[ \t]+)([A-Za-z0-9._~+/=-]{8,512})"
+)
+STANDALONE_AUTH_STOPWORDS = frozenset({
+    "token", "tokens", "auth", "authentication", "authorization", "header", "headers",
+    "credential", "credentials", "plan", "tier", "info", "mode", "example",
+    "placeholder", "string", "value", "scheme", "format", "access", "basic",
+})
+
+# HTTP Cookie (request) & Set-Cookie (response) headers parsed separately (Council P0 fix!)
+REQ_COOKIE_HEADER_RE = re.compile(r"(?im)(^cookie[ \t]*:[ \t]*)([^\r\n\x00]{1,1024}(?:\r?\n[ \t]+[^\r\n\x00]{1,1024})*)")
+SET_COOKIE_HEADER_RE = re.compile(r"(?im)(^set-cookie[ \t]*:[ \t]*)([^\r\n\x00]{1,1024}(?:\r?\n[ \t]+[^\r\n\x00]{1,1024})*)")
+COOKIE_PAIR_RE = re.compile(r"([^=;\s]{1,64}=)([^;\r\n]{1,512})")
+COOKIE_SAFE_ATTRS = frozenset({"path", "domain", "expires", "max-age", "samesite", "priority"})
+SESSION_KV_RE = re.compile(
+    r"(?i)(\b(?:session(?:[_-]?id)?|sessionid|jsessionid|phpsessid|connect\.sid|csrftoken|csrf[_-]?token|xsrf[_-]?token|sid)[ \t]*[:=][ \t]*['\x22]?)([^\s'\"\x00;,}\]]{1,256})(['\x22]?)"
+)
+
+# URL-embedded credentials: remove ENTIRE user:pass@ userinfo (Council P0 fix!)
+URL_USERINFO_RE = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]{1,20}://)([^/\s:@\x00]{1,128}:[^/\s@\x00]{1,256})(@)")
+# URL query-parameter secrets (supports & and ; separators + percent-decoded parameter names like %74oken=!)
+URL_QUERY_PAIR_RE = re.compile(r"([?&;])([^=&;#\s\x00]{1,96}=)([^&#;\s'\"\x00]{1,512})")
+URL_SENSITIVE_QUERY_KEYS = frozenset({
+    "token", "access_token", "refresh_token", "id_token", "auth_token", "apikey", "api_key",
+    "key", "secret", "client_secret", "password", "passwd", "pwd", "auth", "authorization",
+    "sig", "signature", "x_amz_signature", "x_amz_security_token", "x_amz_credential",
+    "session", "session_id", "sid", "code", "credential", "private_key",
+})
+
+# Generalized quoted & unquoted credential key-value patterns (short values >= 1 char; horizontal whitespace)
+_CRED_KEY_ALTS = (
+    r"(?:(?:x[_-])?(?:api|access|secret|private|client|signing|webhook|master|encryption|auth|refresh|id|bearer|oauth|session|csrf)[_-]?(?:key|secret|token|id)"
+    r"|password|passwd|passphrase|passcode|pwd|secret|token|apikey|authorization|credential|credentials|auth)"
+)
+CTX_QUOTED_SECRET_RE = re.compile(
+    r"(?i)(['\x22]?" + _CRED_KEY_ALTS + r"['\x22]?[ \t]*[:=][ \t]*)(?:\"((?:[^\"\\\r\n]|\\.){1,512})\"|'((?:[^'\\\r\n]|\\.){1,512})')"
+)
+CTX_UNQUOTED_SECRET_RE = re.compile(
+    r"(?i)(['\x22]?" + _CRED_KEY_ALTS + r"['\x22]?[ \t]*[:=][ \t]*)([^\s'\"`,;}\x00]{1,256})"
+)
+CTX_UNQUOTED_SAFE_VALUES = frozenset({"true", "false", "null", "none", "undefined", "required", "optional", "bearer", "basic"})
+AUTH_SCHEME_KEYWORDS = frozenset({"bearer", "basic", "token", "apikey", "api-key", "digest", "aws4-hmac-sha256", "oauth", "hmac"})
+
+# Calibrated high-entropy opaque secret token fallback (wires up _entropy safely with low FP)
+OPAQUE_HIGH_ENTROPY_RE = re.compile(r"(?<![A-Za-z0-9_./:-])([A-Za-z0-9_+/=-]{28,160})(?![A-Za-z0-9_./:-])")
+HEX_ONLY_RE = re.compile(r"^[0-9a-fA-F]+$")
+
+SENSITIVE_JSON_EXACT_KEYS = frozenset({
+    "password", "passwd", "passphrase", "pwd", "secret", "secrets", "token", "tokens",
+    "apikey", "api_key", "access_key", "secret_key", "private_key", "client_secret",
+    "signing_secret", "webhook_secret", "master_key", "encryption_key",
+    "access_token", "refresh_token", "id_token", "auth_token", "bearer_token",
+    "oauth_token", "session_token", "csrf_token", "xsrf_token", "jwt", "pat",
+    "authorization", "proxy_authorization", "cookie", "set_cookie",
+    "session", "session_id", "sessionid", "sid", "credential", "credentials",
+    "x_api_key", "x_auth_token", "x_access_token", "auth_header", "auth",
+})
+SENSITIVE_JSON_SUFFIXES = (
+    "_password", "_passwd", "_passphrase", "_pwd", "_secret", "_token",
+    "_api_key", "_apikey", "_access_key", "_private_key", "_signing_key",
+    "_credential", "_credentials", "_cookie", "_session_id", "_jwt", "_pat",
+)
+SAFE_JSON_META_KEYS = frozenset({
+    "token_count", "max_tokens", "prompt_tokens", "completion_tokens",
+    "total_tokens", "input_tokens", "output_tokens", "password_min_length",
+    "token_ttl", "token_expiry", "token_type", "auth_type", "auth_mode",
+})
+MAX_JSON_RECURSION_DEPTH = 32
+MAX_EMBEDDED_JSON_SPANS = 256
+
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 EXT_SAFE_RE = re.compile(r"^[a-z0-9]{1,12}$")
 REDACT_MARKER_SEARCH_BLOCK_RE = re.compile(r"\[redacted", re.I)
@@ -93,24 +175,321 @@ def _entropy(s: str) -> float:
     return -sum((s.count(c) / n) * math.log2(s.count(c) / n) for c in set(s)) if n else 0.0
 
 
-def redact_before_llm(text: str, replacement: str = "[REDACTED_BY_MONOSNAP_DLP]", entropy_replacement: str = "[REDACTED_HIGH_ENTROPY]") -> tuple[str, int]:
+def _is_already_redacted(val: str, replacement: str, entropy_replacement: str) -> bool:
+    # Council P0-2 Fix: Exact canonical marker equality ONLY! Never trust attacker prefix `[REDACTED]secret` or embedded `\ue000`!
+    return val == replacement or val == entropy_replacement
+
+
+def _normalize_key_name(key: str) -> str:
+    # Council P0/P1 Fix: NFKC canonicalization catches full-width/compatibility Unicode confusables (e.g. ｐａｓｓｗｏｒｄ)
+    cleaned = unicodedata.normalize("NFKC", INVISIBLE_FORMAT_RE.sub("", key)).strip().lower()
+    return re.sub(r"[\s.-]+", "_", cleaned)
+
+
+def _is_sensitive_json_key(key: str) -> bool:
+    norm = _normalize_key_name(key)
+    if norm in SAFE_JSON_META_KEYS:
+        return False
+    if norm in SENSITIVE_JSON_EXACT_KEYS:
+        return True
+    return any(norm.endswith(sfx) for sfx in SENSITIVE_JSON_SUFFIXES)
+
+
+def _redact_cookie_header_value(raw_val: str, replacement: str, entropy_replacement: str, is_set_cookie: bool) -> tuple[str, int]:
+    # Council P0 Fix: Request `Cookie:` NEVER exempts any name; `Set-Cookie:` ALWAYS redacts leading pair (idx 0) unconditionally!
+    parts = raw_val.split(";")
+    out_parts: list[str] = []
+    hits = 0
+    for idx, seg in enumerate(parts):
+        m = COOKIE_PAIR_RE.search(seg)
+        if not m:
+            out_parts.append(seg)
+            continue
+        lhs = m.group(1)
+        val = m.group(2)
+        attr_name = lhs[:-1].strip().lower()
+        if is_set_cookie and idx > 0 and attr_name in COOKIE_SAFE_ATTRS:
+            out_parts.append(seg)
+            continue
+        if _is_already_redacted(val.strip(), replacement, entropy_replacement):
+            out_parts.append(seg)
+            continue
+        hits += 1
+        out_parts.append(seg[: m.start(2)] + replacement + seg[m.end(2) :])
+    return ";".join(out_parts), hits
+
+
+def _redact_text_rules(text: str, replacement: str, entropy_replacement: str) -> tuple[str, int]:
     count = 0
-    out = text
+    out = INVISIBLE_FORMAT_RE.sub("", text)
+
+    # 1. Explicit vendor formats, PEM/PGP blocks, JWTs, whsec_, emails
     for rx in REDACT_PATTERNS:
         out, n = rx.subn(replacement, out)
         count += n
 
-    def _ctx_repl(m: re.Match[str]) -> str:
+    # 2. URL-embedded credentials: scrub ENTIRE user:pass@ userinfo (Council P0 fix!)
+    def _url_repl(m: re.Match[str]) -> str:
         nonlocal count
         val = m.group(2)
-        # Council P1 Fix: Redact explicit credential contexts unconditionally (closing 16-19 char & low-entropy password leaks)
-        if val.startswith("[REDACTED"):
+        if _is_already_redacted(val, replacement, entropy_replacement):
             return m.group(0)
         count += 1
-        return m.group(1) + entropy_replacement + m.group(3)
+        return m.group(1) + replacement + m.group(3)
 
-    out = CTX_SECRET_RE.sub(_ctx_repl, out)
+    out = URL_USERINFO_RE.sub(_url_repl, out)
+
+    # 2b. URL query-parameter secrets (?token=, &%61pi_key=, ;password= — Council P0/P1 fix!)
+    def _url_q_repl(m: re.Match[str]) -> str:
+        nonlocal count
+        raw_key = m.group(2)[:-1]
+        val = m.group(3)
+        norm_k = _normalize_key_name(unquote(raw_key))
+        if norm_k in URL_SENSITIVE_QUERY_KEYS and not _is_already_redacted(val, replacement, entropy_replacement):
+            count += 1
+            return m.group(1) + m.group(2) + replacement
+        return m.group(0)
+
+    out = URL_QUERY_PAIR_RE.sub(_url_q_repl, out)
+
+    # 3. HTTP Authorization headers (Bearer, Basic, Token, ApiKey, Digest, AWS4, OAuth, HMAC + folded continuations)
+    def _auth_hdr_repl(m: re.Match[str]) -> str:
+        nonlocal count
+        val = m.group(2)
+        if _is_already_redacted(val, replacement, entropy_replacement):
+            return m.group(0)
+        count += 1
+        return m.group(1) + replacement
+
+    out = AUTH_HEADER_RE.sub(_auth_hdr_repl, out)
+
+    # 4. Standalone Bearer / Basic opaque tokens (outside explicit Authorization: header)
+    def _standalone_auth_repl(m: re.Match[str]) -> str:
+        nonlocal count
+        val = m.group(2)
+        if val.lower() in STANDALONE_AUTH_STOPWORDS or _is_already_redacted(val, replacement, entropy_replacement):
+            return m.group(0)
+        count += 1
+        return m.group(1) + replacement
+
+    out = STANDALONE_AUTH_SCHEME_RE.sub(_standalone_auth_repl, out)
+
+    # 5. HTTP Cookie (request) & Set-Cookie (response) headers parsed separately + session key-value pairs
+    def _req_cookie_repl(m: re.Match[str]) -> str:
+        nonlocal count
+        scrubbed_val, hits = _redact_cookie_header_value(m.group(2), replacement, entropy_replacement, is_set_cookie=False)
+        count += hits
+        return m.group(1) + scrubbed_val
+
+    def _set_cookie_repl(m: re.Match[str]) -> str:
+        nonlocal count
+        scrubbed_val, hits = _redact_cookie_header_value(m.group(2), replacement, entropy_replacement, is_set_cookie=True)
+        count += hits
+        return m.group(1) + scrubbed_val
+
+    out = REQ_COOKIE_HEADER_RE.sub(_req_cookie_repl, out)
+    out = SET_COOKIE_HEADER_RE.sub(_set_cookie_repl, out)
+
+    def _sess_repl(m: re.Match[str]) -> str:
+        nonlocal count
+        val = m.group(2)
+        if _is_already_redacted(val, replacement, entropy_replacement):
+            return m.group(0)
+        count += 1
+        return m.group(1) + replacement + m.group(3)
+
+    out = SESSION_KV_RE.sub(_sess_repl, out)
+
+    # 6. Quoted credential fields (supports JSON fragments, YAML, TOML, spaced passphrases & escaped quotes)
+    def _ctx_quoted_repl(m: re.Match[str]) -> str:
+        nonlocal count
+        if m.group(2) is not None:
+            val = m.group(2)
+            q = '"'
+        else:
+            val = m.group(3) or ""
+            q = "'"
+        if _is_already_redacted(val, replacement, entropy_replacement):
+            return m.group(0)
+        count += 1
+        return m.group(1) + q + replacement + q
+
+    out = CTX_QUOTED_SECRET_RE.sub(_ctx_quoted_repl, out)
+
+    # 7. Unquoted credential fields (short values >= 1 char; Council P0 fix — handles [REDACTED]smuggled cleanly!)
+    def _ctx_unquoted_repl(m: re.Match[str]) -> str:
+        nonlocal count
+        lhs = m.group(1)
+        val = m.group(2)
+        trailing = ""
+        while val.endswith("]") and "[" not in val:
+            trailing = "]" + trailing
+            val = val[:-1]
+        if not val:
+            return m.group(0)
+        if "authorization" in lhs.lower() and val.lower() in AUTH_SCHEME_KEYWORDS:
+            return m.group(0)
+        if val.lower() in CTX_UNQUOTED_SAFE_VALUES or _is_already_redacted(val, replacement, entropy_replacement):
+            return m.group(0)
+        count += 1
+        return lhs + entropy_replacement + trailing
+
+    out = CTX_UNQUOTED_SECRET_RE.sub(_ctx_unquoted_repl, out)
+
+    # 8. Wired Shannon entropy fallback for naked opaque high-entropy tokens (>= 28 chars, 3+ classes, H >= 4.5)
+    def _ent_repl(m: re.Match[str]) -> str:
+        nonlocal count
+        tok = m.group(1)
+        if _is_already_redacted(tok, replacement, entropy_replacement):
+            return m.group(0)
+        if UUID_RE.match(tok) or HEX_ONLY_RE.match(tok):
+            return m.group(0)
+        classes = (
+            any("a" <= c <= "z" for c in tok)
+            + any("A" <= c <= "Z" for c in tok)
+            + any("0" <= c <= "9" for c in tok)
+            + any(c in "_+/=-" for c in tok)
+        )
+        if classes >= 3 and _entropy(tok) >= 4.5:
+            count += 1
+            return entropy_replacement
+        return m.group(0)
+
+    out = OPAQUE_HIGH_ENTROPY_RE.sub(_ent_repl, out)
     return out, count
+
+
+def _redact_json_node(
+    node: Any,
+    replacement: str,
+    entropy_replacement: str,
+    force_redact: bool = False,
+    depth: int = 0,
+) -> tuple[Any, int]:
+    if depth > MAX_JSON_RECURSION_DEPTH:
+        return replacement, 1
+    if isinstance(node, dict):
+        total = 0
+        out_dict: dict[Any, Any] = {}
+        for k, v in node.items():
+            raw_k = str(k) if not isinstance(k, str) else k
+            # Council P2 + P0 Fix: Scrub secrets inside key names too while preserving benign key spelling
+            scrubbed_k, kn = _redact_text_rules(raw_k, replacement, entropy_replacement)
+            total += kn
+            # Council P0 Fix: When force_redact=True, SAFE_JSON_META_KEYS NEVER exempts nested leaves inside a sensitive subtree!
+            child_force = force_redact or _is_sensitive_json_key(raw_k)
+            if child_force and isinstance(v, str):
+                if v and not _is_already_redacted(v, replacement, entropy_replacement):
+                    out_dict[scrubbed_k] = replacement
+                    total += 1
+                else:
+                    out_dict[scrubbed_k] = v
+            elif child_force and isinstance(v, (int, float)) and not isinstance(v, bool):
+                out_dict[scrubbed_k] = replacement
+                total += 1
+            else:
+                new_v, n = _redact_json_node(v, replacement, entropy_replacement, force_redact=child_force, depth=depth + 1)
+                out_dict[scrubbed_k] = new_v
+                total += n
+        return out_dict, total
+    if isinstance(node, list):
+        total = 0
+        out_list: list[Any] = []
+        for item in node:
+            new_item, n = _redact_json_node(item, replacement, entropy_replacement, force_redact=force_redact, depth=depth + 1)
+            out_list.append(new_item)
+            total += n
+        return out_list, total
+    if isinstance(node, str):
+        if force_redact:
+            if node and not _is_already_redacted(node, replacement, entropy_replacement):
+                return replacement, 1
+            return node, 0
+        stripped = INVISIBLE_FORMAT_RE.sub("", node).strip()
+        if len(stripped) >= 2 and stripped[0] in ("{", "[") and depth < MAX_JSON_RECURSION_DEPTH - 2:
+            try:
+                inner = json.loads(stripped)
+                if isinstance(inner, (dict, list)):
+                    redacted_inner, inner_n = _redact_json_node(inner, replacement, entropy_replacement, force_redact=False, depth=depth + 1)
+                    if inner_n > 0:
+                        return json.dumps(redacted_inner, ensure_ascii=False), inner_n
+            except (json.JSONDecodeError, ValueError, RecursionError):
+                pass
+        return _redact_text_rules(node, replacement, entropy_replacement)
+    return node, 0
+
+
+def _redact_embedded_json_spans(text: str, replacement: str, entropy_replacement: str) -> tuple[str, int]:
+    decoder = json.JSONDecoder()
+    pos = 0
+    n_len = len(text)
+    spans = 0
+    total_hits = 0
+    chunks: list[str] = []
+    while pos < n_len and spans < MAX_EMBEDDED_JSON_SPANS:
+        idx_obj = text.find("{", pos)
+        idx_arr = text.find("[", pos)
+        if idx_obj == -1 and idx_arr == -1:
+            chunks.append(text[pos:])
+            pos = n_len
+            break
+        if idx_obj == -1:
+            nxt = idx_arr
+        elif idx_arr == -1:
+            nxt = idx_obj
+        else:
+            nxt = min(idx_obj, idx_arr)
+        chunks.append(text[pos:nxt])
+        try:
+            obj, end = decoder.raw_decode(text, nxt)
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            chunks.append(text[nxt])
+            pos = nxt + 1
+            continue
+        spans += 1
+        if isinstance(obj, (dict, list)):
+            redacted_obj, hits = _redact_json_node(obj, replacement, entropy_replacement, force_redact=False, depth=0)
+            if hits > 0:
+                total_hits += hits
+                chunks.append(json.dumps(redacted_obj, ensure_ascii=False))
+            else:
+                chunks.append(text[nxt:end])
+        else:
+            chunks.append(text[nxt:end])
+        pos = end
+    if pos < n_len:
+        chunks.append(text[pos:])
+    return "".join(chunks), total_hits
+
+
+def redact_before_llm(text: str, replacement: str = "[REDACTED_BY_MONOSNAP_DLP]", entropy_replacement: str = "[REDACTED_HIGH_ENTROPY]") -> tuple[str, int]:
+    # Council P0-2 Fix: Strip attacker-injected invisible format chars AND pre-existing PUA sentinel `\ue000` (unless called on already-masked sentinel equality)
+    normalized = INVISIBLE_FORMAT_RE.sub("", text)
+    if replacement != SEARCH_MASK_SENTINEL and entropy_replacement != SEARCH_MASK_SENTINEL:
+        normalized = normalized.replace(SEARCH_MASK_SENTINEL, "")
+    stripped = normalized.strip()
+
+    # Layer 1: Whole-document structural JSON walker (handles nested objects, escaped quotes, short/spaced secrets)
+    if len(stripped) >= 2 and stripped[0] in ("{", "["):
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, (dict, list)):
+                redacted_obj, count = _redact_json_node(parsed, replacement, entropy_replacement, force_redact=False, depth=0)
+                indent = 2 if "\n" in normalized else None
+                # CRITICAL: ensure_ascii=False prevents SEARCH_MASK_SENTINEL (\ue000) from being escaped into searchable ASCII!
+                rendered = json.dumps(redacted_obj, indent=indent, ensure_ascii=False)
+                if normalized.endswith("\n"):
+                    rendered += "\n"
+                return rendered, count
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            pass
+
+    # Layer 2: Embedded JSON objects/arrays inside mixed text/logs/OCR
+    out, count = _redact_embedded_json_spans(normalized, replacement, entropy_replacement)
+
+    # Layer 3 + 4: Hardened regex rules + wired Shannon entropy catch-all
+    out, text_hits = _redact_text_rules(out, replacement, entropy_replacement)
+    return out, count + text_hits
 
 
 def _dir_flags() -> int:
@@ -716,7 +1095,7 @@ def main() -> int:
                 # 1. Verify initialize exposes protocolVersion 2025-11-25 + server instructions AND rejects non-string/null protocolVersion (-32602)
                 r_init = handle_jsonrpc_request({"id": 100, "method": "initialize", "params": {}}, root_fd, False)
                 assert r_init["result"]["protocolVersion"] == "2025-11-25"
-                assert r_init["result"]["serverInfo"]["version"] == "1.1.3"
+                assert r_init["result"]["serverInfo"]["version"] == "1.1.4"
                 assert "list_captures" in r_init["result"]["instructions"] and "read_sanitized_capture" in r_init["result"]["instructions"]
                 r_init_legacy = handle_jsonrpc_request({"id": 101, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}, root_fd, False)
                 assert r_init_legacy["result"]["protocolVersion"] == "2025-03-26"
@@ -788,15 +1167,58 @@ def main() -> int:
                 ok_text = r_ok["result"]["content"][0]["text"]
                 assert "[REDACTED" in ok_text and ("AK" + "IA1234") not in ok_text and "Z9kL3mP8" not in ok_text
                 assert "550e8400-e29b-41d4-a716-446655440000" in ok_text
+
+                # 7. v1.1.4 CVD Security Regression: JSON credentials, Bearer/Basic, short/spaced passwords, whsec_, cookies, URL userinfo, PGP, email, zero-width & zero-oracle search
+                (root / "v114_sec.json").write_text(
+                    '{"password": "DummyPassphrase-2026!x", "api_key": "dummyJsonApiKeyValue2026", '
+                    '"nested": {"client_secret": "DummyNested99", "raw": "{\\"password\\": \\"DummyEscaped2026!\\"}"}, '
+                    '"safe_note": "public release summary", "token_count": 42}\n',
+                    encoding="utf-8",
+                )
+                (root / "v114_hdrs.txt").write_text(
+                    "Authorization: Bearer dummyOpaqueTokenValue1234567890\n"
+                    "Authorization: Basic ZHVtbXlVc2VyOmR1bW15UGFzczIwMjY=\n"
+                    "password=DummyShort1\n"
+                    'password="correct horse dummy staple"\n'
+                    "STRIPE_WEBHOOK=whsec_dummyWebhookSecret9876543210abcd\n"
+                    "https://dummyadmin:DummyDbPass99!@db.example.com:5432/prod\n"
+                    "Cookie: session_id=dummySessTok99887766; Path=/; HttpOnly\n"
+                    "-----BEGIN PGP PRIVATE KEY BLOCK-----\nDummyPGPBodyLine1234567890\n-----END PGP PRIVATE KEY BLOCK-----\n"
+                    "Contact security-ops@example.com for details\n"
+                    "api\u200b_key=DummyZeroWidthSecret2026!!\n",
+                    encoding="utf-8",
+                )
+                r_j = handle_jsonrpc_request({"id": 201, "method": "tools/call", "params": {"name": "read_sanitized_capture", "arguments": {"path": "v114_sec.json"}}}, root_fd, False)
+                j_txt = r_j["result"]["content"][0]["text"]
+                for leaked_s in ("DummyPassphrase", "dummyJsonApiKeyValue2026", "DummyNested99", "DummyEscaped2026"):
+                    assert leaked_s not in j_txt, f"JSON leak: {leaked_s}"
+                assert "public release summary" in j_txt and "42" in j_txt
+
+                r_h = handle_jsonrpc_request({"id": 202, "method": "tools/call", "params": {"name": "read_sanitized_capture", "arguments": {"path": "v114_hdrs.txt"}}}, root_fd, False)
+                h_txt = r_h["result"]["content"][0]["text"]
+                for leaked_s in (
+                    "dummyOpaqueTokenValue1234567890", "ZHVtbXlVc2Vy", "DummyShort1",
+                    "correct horse dummy staple", "whsec_dummyWebhook", "DummyDbPass99!",
+                    "dummySessTok99887766", "DummyPGPBodyLine", "security-ops@example.com",
+                    "DummyZeroWidthSecret2026",
+                ):
+                    assert leaked_s not in h_txt, f"Header/text leak: {leaked_s}"
+                # Zero-oracle search MUST return 0 matches for every secret class
+                for probe in ("DummyPassphrase", "dummyJsonApiKey", "dummyOpaqueToken", "DummyShort1", "correct horse", "dummySessTok", "DummyPGPBody"):
+                    r_so = handle_jsonrpc_request({"id": 203, "method": "tools/call", "params": {"name": "search_captures", "arguments": {"query": probe}}}, root_fd, False)
+                    assert json.loads(r_so["result"]["content"][0]["text"])["matched_files"] == 0, f"Search oracle leaked for {probe}"
+                # Idempotence check
+                assert redact_before_llm(j_txt)[0] == j_txt
+                assert redact_before_llm(h_txt)[0] == h_txt
             finally:
                 os.close(root_fd)
             (root / "hard.txt").unlink()
             ext.unlink()
             outside.rmdir()
             print(
-                f"MONOSNAP_MCP_V113_COUNCIL_HARDENED_SELF_TEST_PASS tools=4 protocol=2025-11-25 instructions=1 "
-                f"fd_pinned_root=1 proto_null_guard=1 size_bucket=1 pua_search_mask=1 unconditional_ctx_dlp=1 "
-                f"env_scrubbed={scrubbed}"
+                f"MONOSNAP_MCP_V114_CVD_COUNCIL_HARDENED_SELF_TEST_PASS tools=4 protocol=2025-11-25 instructions=1 "
+                f"fd_pinned_root=1 proto_null_guard=1 size_bucket=1 pua_search_mask=1 structural_json_dlp=1 "
+                f"bearer_basic_cookie_pgp_url_dlp=1 env_scrubbed={scrubbed}"
             )
         return 0
 

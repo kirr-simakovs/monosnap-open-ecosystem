@@ -95,3 +95,30 @@ test("6. End-to-end tools/call scrubs appName + wraps OCR in OWASP LLM01 untrust
   assert.equal(payload.markdown.includes("https://monosnap.ai"), true);
   fs.rmSync(tmp, { recursive: true, force: true });
 });
+
+test("7. CVD v1.1.4 regression: JSON creds, opaque Bearer/Basic, Cookie, whsec_, PGP block & zero-width", () => {
+  const sample = [
+    '{"password": "DummyPassphrase-2026!x", "api_key": "dummyJsonApiKeyValue2026"}',
+    "Authorization: Bearer dummyOpaqueTokenValue1234567890",
+    "Authorization: Basic ZHVtbXlVc2VyOmR1bW15UGFzczIwMjY=",
+    "Cookie: session_id=dummySessTok99887766; csrftoken=dummyCsrf1234",
+    "STRIPE_WEBHOOK=whsec_dummyWebhookSecret9876543210abcd",
+    "-----BEGIN PGP PRIVATE KEY BLOCK-----\nDummyPGPBodyLine1234567890\n-----END PGP PRIVATE KEY BLOCK-----",
+    "api\u200b_key=DummyZeroWidthSecret2026!!",
+    "Monosnap 7.3 release ready"
+  ].join("\n");
+  const out = redactSecrets(sample);
+  for (const s of [
+    "DummyPassphrase-2026!x",
+    "dummyJsonApiKeyValue2026",
+    "dummyOpaqueTokenValue1234567890",
+    "ZHVtbXlVc2Vy",
+    "dummySessTok99887766",
+    "whsec_dummyWebhook",
+    "DummyPGPBodyLine1234567890",
+    "DummyZeroWidthSecret2026"
+  ]) {
+    assert.equal(out.includes(s), false, `Leaked: ${s}`);
+  }
+  assert.equal(out.includes("Monosnap 7.3 release ready"), true);
+});

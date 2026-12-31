@@ -9,7 +9,7 @@ export const MAX_STORE_FILE_BYTES = 1_048_576; // 1 MiB cap
 
 export const SERVER_INFO = {
   name: "@monosnap/mcp-server",
-  version: "1.0.8",
+  version: "1.1.4",
   author: "Kirr Simakovs"
 };
 

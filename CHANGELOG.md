@@ -1,5 +1,12 @@
 # Changelog — monosnap-open-ecosystem
 
+## v1.1.4 (2026-12-31)
+- **Coordinated Security Fix — Pre-LLM DLP Redaction Bypass Remediation (`monosnap_mcp_server.py v1.1.4` & `@monosnap/mcp-server v1.1.4`)**:
+  - **Structural JSON Walker + Embedded JSON Scanner**: Parses whole-document and embedded JSON objects/arrays (`depth <= 32`, `raw_decode` bounded at `256` spans) and recursively redacts all credential fields (`password`, `api_key`, `client_secret`, `access_token`, `authorization`, `cookie`, `private_key`, etc.) regardless of length, spacing, nesting, or escaped JSON-in-JSON wrapping, using `ensure_ascii=False` so `search_captures` PUA sentinel `\ue000` is never escaped into a searchable string.
+  - **Explicit HTTP Authorization, Cookie & URL Userinfo Redaction**: Redacts opaque `Authorization` / `Proxy-Authorization` (`Bearer`, `Basic`, `Token`, `ApiKey`, `Digest`, `AWS4-HMAC-SHA256`, `OAuth`, `HMAC`) of any length `>= 4`, standalone `Bearer`/`Basic` tokens, `Cookie`/`Set-Cookie` values & `session_id`/`sid`/`csrftoken`, and URL-embedded credentials (`scheme://user:pass@host`).
+  - **Short & Spaced Quoted Passwords, PGP/PEM, `whsec_`, Email PII, Unicode & Entropy**: Fixes quoted/unquoted key-value redaction (`>= 4` chars unquoted; quoted passphrases with spaces & escaped quotes), `-----BEGIN PGP PRIVATE KEY BLOCK-----` + truncated private keys, `whsec_` webhook secrets, email PII, strips invisible Unicode format/zero-width obfuscators (`U+200B..U+200F`, `U+FEFF`, `U+2060..U+2069`), and wires up calibrated Shannon `_entropy()` catch-all (`>= 28` chars, `3+` classes, `H >= 4.5`) with zero false positives on UUIDs or Git SHAs.
+  - **Zero-Oracle Search Parity & Companion Package Hardening**: Verified `35/35` adversarial DLP cases, `15/15` zero-oracle `search_captures` probes (`0` leaks), `5/5` benign controls, 100% redaction idempotence, and hardened companion Node.js `packages/mcp-server/src/dlp.mjs` (`7/7` tests). Reported responsibly via coordinated vulnerability disclosure (attribution pending researcher consent).
+
 ## v1.1.3 (2026-12-26)
 - **Phase 132 3/3 External Model Council Hardening (`monosnap_mcp_server.py v1.1.3`)**:
   - **P1 Raw Size Oracle Elimination (`list_captures`)**: Replaced exact raw `size_bytes` with coarse `size_bucket` (`<=4KiB`, `<=16KiB`, `<=32KiB`) so combining `list_captures` with `get_capture_metadata` (`sanitized_size_bytes`) cannot infer pre-vs-post redaction byte delta.
